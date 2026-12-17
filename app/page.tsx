@@ -1,69 +1,1406 @@
-import Image from "next/image";
+"use client";
 
-export default function Home() {
+import Image from "next/image";
+import {
+  useEffect,
+  useRef,
+  useState,
+  type ChangeEvent,
+  type FormEvent,
+  type PointerEvent as ReactPointerEvent,
+} from "react";
+import {
+  DEFAULT_PORTFOLIO,
+  isPortfolioData,
+  type PortfolioData,
+  type ProfileDetail,
+  type PortfolioProfile,
+  type Project,
+  type ProjectCategory,
+  type SkillGroup,
+  type TourPhoto,
+} from "@/lib/portfolio";
+import { loadLocalPortfolio, saveLocalPortfolio } from "@/lib/portfolio-local";
+
+type CategoryFilter = "All" | ProjectCategory;
+type CropKind = "profile" | "gallery";
+
+interface PhotoCropSession {
+  files: File[];
+  titles: string[];
+  kind: CropKind;
+  aspect: "square" | "landscape";
+  index: number;
+  completed: File[];
+  sourceUrl: string;
+  zoom: number;
+  offsetX: number;
+  offsetY: number;
+}
+
+interface CropDragState {
+  pointerId: number;
+  startX: number;
+  startY: number;
+  offsetX: number;
+  offsetY: number;
+}
+
+const PROJECT_CATEGORIES: ProjectCategory[] = ["Web & Database", "Networking", "Hardware"];
+const MAX_PHOTO_SIZE = 20 * 1024 * 1024;
+const MAX_PHOTOS_PER_UPLOAD = 20;
+const TOUR_ORBIT_POINTS = [
+  { left: 50, top: 16 }, { left: 63, top: 18 },
+  { left: 76, top: 26 }, { left: 84, top: 38 },
+  { left: 86, top: 50 }, { left: 84, top: 62 },
+  { left: 76, top: 74 }, { left: 63, top: 82 },
+  { left: 50, top: 84 }, { left: 37, top: 82 },
+  { left: 24, top: 74 }, { left: 16, top: 62 },
+  { left: 14, top: 50 }, { left: 16, top: 38 },
+  { left: 24, top: 26 }, { left: 37, top: 18 },
+] as const;
+
+function getInitials(name: string): string {
+  const parts = name.trim().split(/\s+/).filter(Boolean);
+  return `${parts[0]?.[0] ?? ""}${parts.length > 1 ? parts[parts.length - 1][0] : ""}`.toUpperCase() || "EY";
+}
+
+function getFirstAndLastName(name: string): string {
+  const parts = name.trim().split(/\s+/).filter(Boolean);
+  return parts.length > 1 ? `${parts[0]} ${parts[parts.length - 1]}` : parts[0] ?? "";
+}
+
+async function responseError(response: Response) {
+  try {
+    const body: unknown = await response.json();
+    if (body && typeof body === "object" && "error" in body && typeof body.error === "string") {
+      return body.error;
+    }
+  } catch {
+    return `Request failed (${response.status}).`;
+  }
+  return `Request failed (${response.status}).`;
+}
+
+async function readPortfolioResponse(response: Response): Promise<{ portfolio: PortfolioData; warning?: string }> {
+  if (!response.ok) throw new Error(await responseError(response));
+  const body: unknown = await response.json();
+  if (!body || typeof body !== "object" || !("portfolio" in body) || !isPortfolioData(body.portfolio)) {
+    throw new Error("The server returned invalid portfolio data.");
+  }
+  return {
+    portfolio: body.portfolio,
+    warning: "warning" in body && typeof body.warning === "string" ? body.warning : undefined,
+  };
+}
+
+export default function Portfolio() {
+  const [activeTab, setActiveTab] = useState<CategoryFilter>("All");
+  const [portfolio, setPortfolio] = useState<PortfolioData>(DEFAULT_PORTFOLIO);
+  const [profileDraft, setProfileDraft] = useState<PortfolioProfile>(DEFAULT_PORTFOLIO.profile);
+  const [projectsDraft, setProjectsDraft] = useState<Project[]>(DEFAULT_PORTFOLIO.projects);
+  const [skillsDraft, setSkillsDraft] = useState<SkillGroup[]>(DEFAULT_PORTFOLIO.skills);
+  const [editorOpen, setEditorOpen] = useState(false);
+  const [pinPromptOpen, setPinPromptOpen] = useState(false);
+  const [pinEntry, setPinEntry] = useState("");
+  const [adminAuthenticated, setAdminAuthenticated] = useState(false);
+  const [adminConfigured, setAdminConfigured] = useState(false);
+  const [storageMode, setStorageMode] = useState<"loading" | "local" | "shared">("loading");
+  const [editorMessage, setEditorMessage] = useState("");
+  const [zoomedPhoto, setZoomedPhoto] = useState<TourPhoto | null>(null);
+  const [cropSession, setCropSession] = useState<PhotoCropSession | null>(null);
+  const [cropReady, setCropReady] = useState(false);
+  const [cropBusy, setCropBusy] = useState(false);
+  const [cropError, setCropError] = useState("");
+  const profileInput = useRef<HTMLInputElement>(null);
+  const tourInput = useRef<HTMLInputElement>(null);
+  const cropFrame = useRef<HTMLDivElement>(null);
+  const cropImage = useRef<HTMLImageElement>(null);
+  const cropSourceUrl = useRef<string | null>(null);
+  const cropDrag = useRef<CropDragState | null>(null);
+  const localObjectUrls = useRef(new Set<string>());
+
+  const profile = portfolio.profile;
+  const tourPhotos = portfolio.photos;
+  const filteredProjects = activeTab === "All"
+    ? portfolio.projects
+    : portfolio.projects.filter((project) => project.category === activeTab);
+
+  useEffect(() => {
+    let cancelled = false;
+    const loadPortfolio = async () => {
+      try {
+        const response = await fetch("/api/portfolio", { cache: "no-store" });
+        if (!response.ok) throw new Error(await responseError(response));
+        const body: unknown = await response.json();
+        if (!body || typeof body !== "object" || !("portfolio" in body) || !isPortfolioData(body.portfolio)) {
+          throw new Error("The server returned invalid portfolio data.");
+        }
+        const sharedStorage = "configured" in body && body.configured === true;
+        const local = sharedStorage
+          ? null
+          : await loadLocalPortfolio(DEFAULT_PORTFOLIO);
+        if (cancelled) {
+          local?.objectUrls.forEach(URL.revokeObjectURL);
+          return;
+        }
+        const loadedPortfolio = local?.portfolio ?? body.portfolio;
+        local?.objectUrls.forEach((url) => localObjectUrls.current.add(url));
+        setPortfolio(loadedPortfolio);
+        setProfileDraft(loadedPortfolio.profile);
+        setProjectsDraft(loadedPortfolio.projects);
+        setSkillsDraft(loadedPortfolio.skills);
+        setStorageMode(sharedStorage ? "shared" : "local");
+        if ("warning" in body && typeof body.warning === "string") {
+          setEditorMessage(body.warning);
+        }
+      } catch (error) {
+        if (!cancelled) {
+          setEditorMessage(error instanceof Error ? error.message : "Could not load shared portfolio data.");
+        }
+      }
+
+      try {
+        const response = await fetch("/api/admin/session", { cache: "no-store" });
+        if (!response.ok) throw new Error(await responseError(response));
+        const body: unknown = await response.json();
+        if (!body || typeof body !== "object") throw new Error("Could not verify the owner session.");
+        if (!cancelled) {
+          setAdminConfigured("configured" in body && body.configured === true);
+          setAdminAuthenticated("authenticated" in body && body.authenticated === true);
+        }
+      } catch {
+        if (!cancelled) setAdminAuthenticated(false);
+      }
+    };
+
+    void loadPortfolio();
+    return () => { cancelled = true; };
+  }, []);
+
+  useEffect(() => () => {
+    localObjectUrls.current.forEach(URL.revokeObjectURL);
+    localObjectUrls.current.clear();
+    if (cropSourceUrl.current) URL.revokeObjectURL(cropSourceUrl.current);
+  }, []);
+
+  useEffect(() => {
+    const closeOnEscape = (event: KeyboardEvent) => {
+      if (event.key === "Escape") {
+        setZoomedPhoto(null);
+        setEditorOpen(false);
+        setPinPromptOpen(false);
+        if (cropSession && !cropBusy) {
+          if (cropSourceUrl.current) URL.revokeObjectURL(cropSourceUrl.current);
+          cropSourceUrl.current = null;
+          setCropSession(null);
+        }
+      }
+    };
+    if (zoomedPhoto || editorOpen || pinPromptOpen || cropSession) {
+      document.body.style.overflow = "hidden";
+      window.addEventListener("keydown", closeOnEscape);
+    }
+    return () => {
+      document.body.style.overflow = "";
+      window.removeEventListener("keydown", closeOnEscape);
+    };
+  }, [zoomedPhoto, editorOpen, pinPromptOpen, cropSession, cropBusy]);
+
+  const openEditor = () => {
+    setEditorMessage("");
+    setProfileDraft(portfolio.profile);
+    setProjectsDraft(portfolio.projects);
+    setSkillsDraft(portfolio.skills);
+    if (adminAuthenticated) {
+      setEditorOpen(true);
+    } else {
+      setPinEntry("");
+      setPinPromptOpen(true);
+    }
+  };
+
+  const authenticateOwner = async (event: FormEvent<HTMLFormElement>) => {
+    event.preventDefault();
+    setEditorMessage("");
+    try {
+      const response = await fetch("/api/admin/session", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ pin: pinEntry }),
+      });
+      if (!response.ok) throw new Error(await responseError(response));
+      setAdminAuthenticated(true);
+      setPinPromptOpen(false);
+      setEditorOpen(true);
+      setPinEntry("");
+    } catch (error) {
+      setEditorMessage(error instanceof Error ? error.message : "Could not verify the owner PIN.");
+    }
+  };
+
+  const signOut = async () => {
+    try {
+      const response = await fetch("/api/admin/session", { method: "DELETE" });
+      if (!response.ok) throw new Error(await responseError(response));
+      setAdminAuthenticated(false);
+      setEditorOpen(false);
+      setEditorMessage("Owner editing session ended.");
+    } catch (error) {
+      setEditorMessage(error instanceof Error ? error.message : "Could not end the editing session.");
+    }
+  };
+
+  const updateProfileDraft = (key: keyof PortfolioProfile, value: string) => {
+    setProfileDraft((current) => ({ ...current, [key]: value }));
+  };
+
+  const addProfileDetail = () => {
+    setProfileDraft((current) => ({
+      ...current,
+      details: [...(current.details ?? []), { label: "", value: "" }],
+    }));
+  };
+
+  const updateProfileDetail = (index: number, update: Partial<ProfileDetail>) => {
+    setProfileDraft((current) => ({
+      ...current,
+      details: (current.details ?? []).map((detail, itemIndex) =>
+        itemIndex === index ? { ...detail, ...update } : detail),
+    }));
+  };
+
+  const removeProfileDetail = (index: number) => {
+    setProfileDraft((current) => ({
+      ...current,
+      details: (current.details ?? []).filter((_, itemIndex) => itemIndex !== index),
+    }));
+  };
+
+  const persistPortfolio = async (next: PortfolioData) => {
+    if (storageMode === "local") {
+      await saveLocalPortfolio(next);
+      setPortfolio(next);
+      return next;
+    }
+    if (storageMode !== "shared") {
+      throw new Error("Portfolio storage is still loading. Please try again.");
+    }
+    const { portfolio: saved } = await readPortfolioResponse(await fetch("/api/portfolio", {
+      method: "PUT",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(next),
+    }));
+    setPortfolio(saved);
+    return saved;
+  };
+
+  const saveProfile = async (event: FormEvent<HTMLFormElement>) => {
+    event.preventDefault();
+    if (!profileDraft.name.trim()) {
+      setEditorMessage("Please enter your name before saving.");
+      return;
+    }
+    if (profileDraft.details?.some((detail) => !detail.label.trim() || !detail.value.trim())) {
+      setEditorMessage("Complete or remove every extra profile detail before saving.");
+      return;
+    }
+    try {
+      const updatedProfile = {
+        ...profileDraft,
+        name: profileDraft.name.trim(),
+        details: (profileDraft.details ?? []).map((detail) => ({
+          label: detail.label.trim(),
+          value: detail.value.trim(),
+        })),
+      };
+      const next: PortfolioData = { ...portfolio, profile: updatedProfile };
+      const saved = await persistPortfolio(next);
+      setProfileDraft(saved.profile);
+      setEditorMessage(storageMode === "local" ? "Profile saved on this browser." : "Profile saved and published.");
+    } catch (error) {
+      setEditorMessage(error instanceof Error ? error.message : "Could not save your profile.");
+    }
+  };
+
+  const beginPhotoCrop = (files: File[], kind: CropKind) => {
+    if (files.length > MAX_PHOTOS_PER_UPLOAD) {
+      setEditorMessage(`Choose no more than ${MAX_PHOTOS_PER_UPLOAD} photos at a time.`);
+      return;
+    }
+    const invalidFile = files.find((file) =>
+      !["image/avif", "image/gif", "image/jpeg", "image/png", "image/webp"].includes(file.type) ||
+      file.size === 0 ||
+      file.size > MAX_PHOTO_SIZE,
+    );
+    if (invalidFile) {
+      setEditorMessage(`"${invalidFile.name}" is not a supported image or exceeds the 20 MB limit.`);
+      return;
+    }
+    setEditorMessage("");
+    if (cropSourceUrl.current) URL.revokeObjectURL(cropSourceUrl.current);
+    const sourceUrl = URL.createObjectURL(files[0]);
+    cropSourceUrl.current = sourceUrl;
+    cropDrag.current = null;
+    setCropReady(false);
+    setCropError("");
+    setCropSession({
+      files,
+      titles: files.map((file) => file.name.replace(/\.[^.]+$/, "").trim().slice(0, 240) || "Tour photo"),
+      kind,
+      aspect: "square",
+      index: 0,
+      completed: [],
+      sourceUrl,
+      zoom: 1,
+      offsetX: 0,
+      offsetY: 0,
+    });
+  };
+
+  const closePhotoCrop = () => {
+    if (cropSourceUrl.current) URL.revokeObjectURL(cropSourceUrl.current);
+    cropSourceUrl.current = null;
+    cropDrag.current = null;
+    setCropReady(false);
+    setCropError("");
+    setCropSession(null);
+  };
+
+  const updateProfilePhoto = (event: ChangeEvent<HTMLInputElement>) => {
+    const file = event.currentTarget.files?.[0];
+    event.currentTarget.value = "";
+    if (file) beginPhotoCrop([file], "profile");
+  };
+
+  const uploadProfilePhoto = async (file: File): Promise<boolean> => {
+    try {
+      if (storageMode === "local") {
+        const url = URL.createObjectURL(file);
+        const next: PortfolioData = {
+          ...portfolio,
+          profile: { ...portfolio.profile, photoUrl: url, photoPath: "profile/local-photo" },
+        };
+        try {
+          await saveLocalPortfolio(next, { profilePhoto: file });
+          localObjectUrls.current.add(url);
+          setPortfolio(next);
+          setProfileDraft(next.profile);
+          setEditorMessage("Profile photo saved on this browser.");
+        } catch (error) {
+          URL.revokeObjectURL(url);
+          throw error;
+        }
+        return true;
+      }
+      if (storageMode !== "shared") throw new Error("Portfolio storage is still loading. Please try again.");
+      const formData = new FormData();
+      formData.set("kind", "profile");
+      formData.append("files", file);
+      const { portfolio: saved, warning } = await readPortfolioResponse(await fetch("/api/portfolio/photos", {
+        method: "POST",
+        body: formData,
+      }));
+      setPortfolio(saved);
+      setProfileDraft(saved.profile);
+      setEditorMessage(warning ?? "Profile photo published for all visitors.");
+      return true;
+    } catch (error) {
+      setEditorMessage(error instanceof Error ? error.message : "Could not upload the profile photo.");
+      return false;
+    }
+  };
+
+  const onCropPointerDown = (event: ReactPointerEvent<HTMLDivElement>) => {
+    if (!cropSession || !cropImage.current) return;
+    event.currentTarget.setPointerCapture(event.pointerId);
+    cropDrag.current = {
+      pointerId: event.pointerId,
+      startX: event.clientX,
+      startY: event.clientY,
+      offsetX: cropSession.offsetX,
+      offsetY: cropSession.offsetY,
+    };
+  };
+
+  const onCropPointerMove = (event: ReactPointerEvent<HTMLDivElement>) => {
+    const drag = cropDrag.current;
+    const image = cropImage.current;
+    const frame = cropFrame.current;
+    if (!cropSession || !drag || drag.pointerId !== event.pointerId || !image || !frame) return;
+    const bounds = frame.getBoundingClientRect();
+    const coverScale = Math.max(bounds.width / image.naturalWidth, bounds.height / image.naturalHeight);
+    const imageScale = coverScale * cropSession.zoom;
+    const maxX = Math.max(0, (image.naturalWidth * imageScale - bounds.width) / 2);
+    const maxY = Math.max(0, (image.naturalHeight * imageScale - bounds.height) / 2);
+    const offsetX = Math.max(-maxX, Math.min(maxX, drag.offsetX + event.clientX - drag.startX));
+    const offsetY = Math.max(-maxY, Math.min(maxY, drag.offsetY + event.clientY - drag.startY));
+    setCropSession((current) => current ? { ...current, offsetX, offsetY } : current);
+  };
+
+  const onCropPointerEnd = (event: ReactPointerEvent<HTMLDivElement>) => {
+    if (cropDrag.current?.pointerId === event.pointerId) cropDrag.current = null;
+  };
+
+  const uploadTourPhotos = async (
+    files: File[],
+    aspect: "square" | "landscape",
+    titles: string[],
+  ): Promise<boolean> => {
+    try {
+      if (titles.length !== files.length || titles.some((title) => !title.trim() || title.trim().length > 240)) {
+        throw new Error("Enter a photo name of no more than 240 characters for each photo.");
+      }
+      if (storageMode === "local") {
+        const photoBlobs = new Map<string, Blob>();
+        const addedPhotos = files.map((file, index): TourPhoto => {
+          const id = crypto.randomUUID();
+          const url = URL.createObjectURL(file);
+          photoBlobs.set(id, file);
+          return {
+            id,
+            title: titles[index].trim(),
+            url,
+            path: `gallery/${id}`,
+            aspect,
+          };
+        });
+        const next: PortfolioData = { ...portfolio, photos: [...portfolio.photos, ...addedPhotos] };
+        try {
+          await saveLocalPortfolio(next, { photoBlobs });
+          addedPhotos.forEach((photo) => localObjectUrls.current.add(photo.url));
+          setPortfolio(next);
+          setEditorMessage(`${files.length} photo${files.length === 1 ? "" : "s"} added to this browser.`);
+        } catch (error) {
+          addedPhotos.forEach((photo) => URL.revokeObjectURL(photo.url));
+          throw error;
+        }
+        return true;
+      }
+      if (storageMode !== "shared") throw new Error("Portfolio storage is still loading. Please try again.");
+      const formData = new FormData();
+      formData.set("kind", "gallery");
+      formData.set("aspect", aspect);
+      files.forEach((file) => formData.append("files", file));
+      titles.forEach((title) => formData.append("titles", title.trim()));
+      const { portfolio: saved, warning } = await readPortfolioResponse(await fetch("/api/portfolio/photos", {
+        method: "POST",
+        body: formData,
+      }));
+      setPortfolio(saved);
+      setEditorMessage(warning ?? `${files.length} photo${files.length === 1 ? "" : "s"} published for all visitors.`);
+      return true;
+    } catch (error) {
+      setEditorMessage(error instanceof Error ? error.message : "Could not upload the selected photos.");
+      return false;
+    }
+  };
+
+  const applyPhotoCrop = async () => {
+    if (!cropSession || !cropReady || cropBusy) return;
+    if (cropSession.kind === "gallery" && !cropSession.titles[cropSession.index]?.trim()) {
+      setCropError("Enter a name for this photo before adding it.");
+      return;
+    }
+    setCropBusy(true);
+    setCropError("");
+    try {
+      const image = cropImage.current;
+      const frame = cropFrame.current;
+      if (!image || !frame || !image.naturalWidth || !image.naturalHeight) {
+        throw new Error("The selected photo is not ready to crop.");
+      }
+      const frameBounds = frame.getBoundingClientRect();
+      const coverScale = Math.max(frameBounds.width / image.naturalWidth, frameBounds.height / image.naturalHeight);
+      const imageScale = coverScale * cropSession.zoom;
+      const sourceWidth = Math.min(image.naturalWidth, frameBounds.width / imageScale);
+      const sourceHeight = Math.min(image.naturalHeight, frameBounds.height / imageScale);
+      const sourceX = Math.max(0, Math.min(image.naturalWidth - sourceWidth,
+        (image.naturalWidth - sourceWidth) / 2 - cropSession.offsetX / imageScale));
+      const sourceY = Math.max(0, Math.min(image.naturalHeight - sourceHeight,
+        (image.naturalHeight - sourceHeight) / 2 - cropSession.offsetY / imageScale));
+      const canvas = document.createElement("canvas");
+      canvas.width = cropSession.aspect === "landscape" ? 1600 : 1200;
+      canvas.height = cropSession.aspect === "landscape" ? 900 : 1200;
+      const context = canvas.getContext("2d");
+      if (!context) throw new Error("Could not prepare the photo crop.");
+      context.drawImage(image, sourceX, sourceY, sourceWidth, sourceHeight, 0, 0, canvas.width, canvas.height);
+      const blob = await new Promise<Blob>((resolve, reject) => {
+        canvas.toBlob((result) => {
+          if (result) resolve(result);
+          else reject(new Error("Could not create the cropped photo."));
+        }, "image/webp", 0.92);
+      });
+      const fileName = cropSession.files[cropSession.index].name.replace(/\.[^.]+$/, "") || "photo";
+      const croppedFile = new File([blob], `${fileName}.webp`, { type: blob.type || "image/webp" });
+      const completed = [...cropSession.completed, croppedFile];
+
+      if (cropSession.index + 1 < cropSession.files.length) {
+        const nextUrl = URL.createObjectURL(cropSession.files[cropSession.index + 1]);
+        if (cropSourceUrl.current) URL.revokeObjectURL(cropSourceUrl.current);
+        cropSourceUrl.current = nextUrl;
+        cropDrag.current = null;
+        setCropReady(false);
+        setCropError("");
+        setCropSession({
+          ...cropSession,
+          aspect: cropSession.aspect,
+          index: cropSession.index + 1,
+          completed,
+          sourceUrl: nextUrl,
+          zoom: 1,
+          offsetX: 0,
+          offsetY: 0,
+        });
+        return;
+      }
+
+      const uploaded = cropSession.kind === "profile"
+        ? await uploadProfilePhoto(croppedFile)
+        : await uploadTourPhotos(completed, cropSession.aspect, cropSession.titles);
+      if (uploaded) {
+        closePhotoCrop();
+      } else {
+        setCropError("Upload failed. Review the message below, then retry or cancel.");
+      }
+    } catch (error) {
+      setCropError(error instanceof Error ? error.message : "Could not crop the selected photo.");
+    } finally {
+      setCropBusy(false);
+    }
+  };
+
+  const removeProfilePhoto = async () => {
+    try {
+      if (storageMode === "local") {
+        const next: PortfolioData = {
+          ...portfolio,
+          profile: { ...portfolio.profile, photoUrl: null, photoPath: null },
+        };
+        await saveLocalPortfolio(next, { profilePhoto: null });
+        setPortfolio(next);
+        setProfileDraft(next.profile);
+        setEditorMessage("Profile photo removed.");
+        return;
+      }
+      if (storageMode !== "shared") throw new Error("Portfolio storage is still loading. Please try again.");
+      const { portfolio: saved, warning } = await readPortfolioResponse(await fetch("/api/portfolio/photos/profile", {
+        method: "DELETE",
+      }));
+      setPortfolio(saved);
+      setProfileDraft(saved.profile);
+      setEditorMessage(warning ?? "Profile photo removed.");
+    } catch (error) {
+      setEditorMessage(error instanceof Error ? error.message : "Could not remove your profile photo.");
+    }
+  };
+
+  const addTourPhotos = (event: ChangeEvent<HTMLInputElement>) => {
+    const input = event.currentTarget;
+    const files = Array.from(input.files ?? []);
+    input.value = "";
+    if (files.length === 0) return;
+    beginPhotoCrop(files, "gallery");
+  };
+
+  const renameTourPhoto = async (id: string, title: string) => {
+    const nextTitle = title.trim();
+    if (!nextTitle) {
+      setEditorMessage("Photo titles cannot be empty.");
+      return;
+    }
+    const next: PortfolioData = {
+      ...portfolio,
+      photos: portfolio.photos.map((photo) => photo.id === id ? { ...photo, title: nextTitle } : photo),
+    };
+    try {
+      await persistPortfolio(next);
+      setZoomedPhoto((photo) => photo?.id === id ? { ...photo, title: nextTitle } : photo);
+      setEditorMessage(storageMode === "local" ? "Photo title saved." : "Photo title saved and published.");
+    } catch (error) {
+      setEditorMessage(error instanceof Error ? error.message : "Could not save the photo title.");
+    }
+  };
+
+  const deleteTourPhoto = async (id: string) => {
+    try {
+      if (storageMode === "local") {
+        const next: PortfolioData = {
+          ...portfolio,
+          photos: portfolio.photos.filter((photo) => photo.id !== id),
+        };
+        await saveLocalPortfolio(next);
+        setPortfolio(next);
+        setZoomedPhoto((photo) => photo?.id === id ? null : photo);
+        setEditorMessage("Photo removed from this browser.");
+        return;
+      }
+      if (storageMode !== "shared") throw new Error("Portfolio storage is still loading. Please try again.");
+      const { portfolio: saved, warning } = await readPortfolioResponse(await fetch(`/api/portfolio/photos/${encodeURIComponent(id)}`, {
+        method: "DELETE",
+      }));
+      setPortfolio(saved);
+      setZoomedPhoto((photo) => photo?.id === id ? null : photo);
+      setEditorMessage(warning ?? "Photo removed from the shared gallery.");
+    } catch (error) {
+      setEditorMessage(error instanceof Error ? error.message : "Could not delete the photo.");
+    }
+  };
+
+  const saveProjectsAndSkills = async (event: FormEvent<HTMLFormElement>) => {
+    event.preventDefault();
+    try {
+      const next: PortfolioData = { ...portfolio, projects: projectsDraft, skills: skillsDraft };
+      const saved = await persistPortfolio(next);
+      setProjectsDraft(saved.projects);
+      setSkillsDraft(saved.skills);
+      setEditorMessage(storageMode === "local" ? "Projects and skills saved on this browser." : "Projects and skills saved and published.");
+    } catch (error) {
+      setEditorMessage(error instanceof Error ? error.message : "Could not save projects and skills.");
+    }
+  };
+
+  const updateProject = (id: string, update: Partial<Project>) => {
+    setProjectsDraft((projects) => projects.map((project) => project.id === id ? { ...project, ...update } : project));
+  };
+
+  const addProject = () => {
+    setProjectsDraft((projects) => [...projects, {
+      id: crypto.randomUUID(),
+      title: "New featured project",
+      category: "Web & Database",
+      description: "",
+      tech: [],
+      github: "",
+      demo: "",
+      accent: "cyan",
+    }]);
+  };
+
+  const updateSkillGroup = (index: number, update: Partial<SkillGroup>) => {
+    setSkillsDraft((groups) => groups.map((group, itemIndex) => itemIndex === index ? { ...group, ...update } : group));
+  };
+
+  const addSkillGroup = () => setSkillsDraft((groups) => [...groups, { group: "New skill group", items: [] }]);
+
   return (
-    <div className="flex flex-col flex-1 items-center justify-center bg-zinc-50 font-sans dark:bg-black">
-      <main className="flex flex-1 w-full max-w-3xl flex-col items-center justify-between py-32 px-16 bg-white dark:bg-black sm:items-start">
-        <Image
-          className="dark:invert h-5 w-[100px]"
-          src="/next.svg"
-          alt="Next.js logo"
-          width={100}
-          height={20}
-          priority
-        />
-        <div className="flex flex-col items-center gap-6 text-center sm:items-start sm:text-left">
-          <h1 className="max-w-xs text-3xl font-semibold leading-10 tracking-tight text-black dark:text-zinc-50">
-            To get started, edit the{" "}
-            <code className="rounded bg-black/[.06] px-1.5 py-0.5 font-mono text-[0.9em] dark:bg-white/[.08]">
-              page.tsx
-            </code>{" "}
-            file.
-          </h1>
-          <p className="max-w-md text-lg leading-8 text-zinc-600 dark:text-zinc-400">
-            Looking for a starting point or more instructions? Head over to{" "}
-            <a
-              href="https://vercel.com/templates?framework=next.js&utm_source=create-next-app&utm_medium=appdir-template-tw&utm_campaign=create-next-app"
-              className="font-medium text-zinc-950 dark:text-zinc-50"
-            >
-              Templates
-            </a>{" "}
-            or the{" "}
-            <a
-              href="https://nextjs.org/learn?utm_source=create-next-app&utm_medium=appdir-template-tw&utm_campaign=create-next-app"
-              className="font-medium text-zinc-950 dark:text-zinc-50"
-            >
-              Learning
-            </a>{" "}
-            center.
-          </p>
+    <div className="site-shell">
+      <div className="star-field" aria-hidden="true" />
+      <div className="space-time-grid" aria-hidden="true" />
+      <div className="milky-way" aria-hidden="true" />
+      <div className="falling-star falling-star-one" aria-hidden="true" />
+      <div className="falling-star falling-star-two" aria-hidden="true" />
+      <div className="falling-star falling-star-three" aria-hidden="true" />
+      <div className="falling-star falling-star-four" aria-hidden="true" />
+      <div className="falling-star falling-star-five" aria-hidden="true" />
+      <div className="falling-star falling-star-six" aria-hidden="true" />
+      <div className="falling-star falling-star-seven" aria-hidden="true" />
+      <div className="falling-star falling-star-eight" aria-hidden="true" />
+      <div className="falling-star falling-star-nine" aria-hidden="true" />
+      <div className="falling-star falling-star-ten" aria-hidden="true" />
+      <div className="falling-star falling-star-eleven" aria-hidden="true" />
+      <div className="falling-star falling-star-twelve" aria-hidden="true" />
+      <div className="falling-star falling-star-thirteen" aria-hidden="true" />
+      <div className="falling-star falling-star-fourteen" aria-hidden="true" />
+      <div className="falling-star falling-star-fifteen" aria-hidden="true" />
+      <div className="falling-star falling-star-sixteen" aria-hidden="true" />
+      <div className="nebula nebula-one" aria-hidden="true" />
+      <div className="nebula nebula-two" aria-hidden="true" />
+      <div className="comet" aria-hidden="true" />
+      <div className="black-hole" aria-hidden="true" />
+      <div className="space-planet space-planet-one" aria-hidden="true" />
+      <div className="space-planet space-planet-two" aria-hidden="true" />
+      <div className="space-planet space-planet-three" aria-hidden="true" />
+      <div className="pulsar" aria-hidden="true" />
+      <div className="asteroid-belt" aria-hidden="true" />
+      <header className="topbar">
+        <a className="brand" href="#top" aria-label="Go to top">
+          {profile.photoUrl ? (
+            <Image className="brand-avatar" src={profile.photoUrl} alt="" width={38} height={38} unoptimized />
+          ) : (
+            <span>EY</span>
+          )}
+          <b>{getFirstAndLastName(profile.name)}</b>
+        </a>
+        <nav className="section-nav" aria-label="Main navigation">
+          <a href="#resume" aria-label="Introduction, Jupiter">Introduction</a>
+          <a href="#tour" aria-label="Tour, Earth">Tour</a>
+          <a href="#projects" aria-label="Projects, Mars">Projects</a>
+          <a href="#contact" aria-label="Contact, Saturn">Contact</a>
+        </nav>
+        <div className="topbar-tools">
+          <a className="topbar-status" href="#contact"><i /> Available</a>
+          <button className="editor-trigger" onClick={openEditor} aria-label="Open owner editor" title="Owner access">✦</button>
         </div>
-        <div className="flex flex-col gap-4 text-base font-medium sm:flex-row">
-          <a
-            className="flex h-12 w-full items-center justify-center gap-2 rounded-full bg-foreground px-5 text-background transition-colors hover:bg-[#383838] dark:hover:bg-[#ccc] md:w-[158px]"
-            href="https://vercel.com/new?utm_source=create-next-app&utm_medium=appdir-template-tw&utm_campaign=create-next-app"
-            target="_blank"
-            rel="noopener noreferrer"
-          >
-            <Image
-              className="dark:invert h-[14px] w-4"
-              src="/vercel.svg"
-              alt="Vercel logomark"
-              width={16}
-              height={14}
-            />
-            Deploy Now
-          </a>
-          <a
-            className="flex h-12 w-full items-center justify-center rounded-full border border-solid border-black/[.08] px-5 transition-colors hover:border-transparent hover:bg-black/[.04] dark:border-white/[.145] dark:hover:bg-[#1a1a1a] md:w-[158px]"
-            href="https://nextjs.org/docs?utm_source=create-next-app&utm_medium=appdir-template-tw&utm_campaign=create-next-app"
-            target="_blank"
-            rel="noopener noreferrer"
-          >
-            Documentation
-          </a>
-        </div>
+      </header>
+
+      <main id="top">
+        <section className="hero" id="about">
+          <div className="hero-copy">
+            <p className="eyebrow"><span /> {profile.role} · {profile.location}</p>
+            <h1>{profile.name}</h1>
+            <h2 className="hero-role">{profile.role}</h2>
+            <p className="hero-lead">{profile.description}</p>
+            <div className="hero-actions">
+              <a className="button-primary" href="#projects">Explore my work <span>↗</span></a>
+              <a className="button-quiet" href="#tour">View tour journal <span>↓</span></a>
+            </div>
+          </div>
+
+          <div className="hero-orbit solar-system" aria-label="Solar system navigation">
+            <div className="orbit orbit-one" />
+            <div className="orbit orbit-two" />
+            <div className="orbit orbit-three" />
+            <div className="sun">
+              {profile.photoUrl ? (
+                <Image src={profile.photoUrl} alt={profile.name} width={500} height={500} unoptimized />
+              ) : (
+                <div className="sun-placeholder">
+                  <span>{getInitials(profile.name)}</span>
+                  <small>{profile.name.split(/\s+/).slice(0, 2).join(" ")}</small>
+                </div>
+              )}
+            </div>
+            {adminAuthenticated && (
+              <button className="sun-upload" onClick={() => profileInput.current?.click()} aria-label="Upload profile photo">＋</button>
+            )}
+            <a className="orbit-destination destination-introduction" href="#resume" aria-label="Go to Introduction">
+              <i className="destination-planet planet-jupiter" />
+              <b>Introduction</b>
+            </a>
+            <a className="orbit-destination destination-tour" href="#tour" aria-label="Go to Tour">
+              <i className="destination-planet planet-earth" />
+              <b>Tour</b>
+            </a>
+            <a className="orbit-destination destination-projects" href="#projects" aria-label="Go to Projects">
+              <i className="destination-planet planet-mars" />
+              <b>Projects</b>
+            </a>
+            <a className="orbit-destination destination-contact" href="#contact" aria-label="Go to Contact">
+              <i className="destination-planet planet-saturn">
+                <span className="saturn-ring saturn-ring-back" aria-hidden="true" />
+                <span className="saturn-ring saturn-ring-front" aria-hidden="true" />
+              </i>
+              <b>Contact</b>
+            </a>
+            <div className="planet-decoration destination-mercury" aria-hidden="true">
+              <i className="destination-planet planet-mercury" />
+            </div>
+            <div className="planet-decoration destination-venus" aria-hidden="true">
+              <i className="destination-planet planet-venus" />
+            </div>
+            <div className="planet-decoration destination-uranus" aria-hidden="true">
+              <i className="destination-planet planet-uranus" />
+            </div>
+            <div className="planet-decoration destination-neptune" aria-hidden="true">
+              <i className="destination-planet planet-neptune" />
+            </div>
+            {adminAuthenticated && (
+              <input ref={profileInput} type="file" accept="image/jpeg,image/png,image/webp,image/avif,image/gif" onChange={updateProfilePhoto} hidden />
+            )}
+          </div>
+        </section>
+
+        <section className="metrics" aria-label="Profile highlights">
+          <div><strong>IT</strong><span>Student</span></div>
+          <div><strong>{String(portfolio.skills.reduce((count, group) => count + group.items.length, 0)).padStart(2, "0")}+</strong><span>Core skills</span></div>
+          <div><strong>{String(portfolio.projects.length).padStart(2, "0")}</strong><span>Featured projects</span></div>
+          <div><strong>{String(portfolio.photos.length).padStart(2, "0")}</strong><span>Tour memories</span></div>
+        </section>
+
+        <section className="resume-section" id="resume">
+          <div className="section-heading resume-heading">
+            <div>
+              <p className="eyebrow"><span /> Get to know me</p>
+              <h2>About myself</h2>
+            </div>
+            <button className="resume-button" type="button" onClick={() => window.print()}>
+              Print introduction <span>↓</span>
+            </button>
+          </div>
+
+          <div className="resume-layout">
+            <aside className="resume-summary">
+              <div className="resume-profile-photo">
+                {profile.photoUrl ? (
+                  <Image src={profile.photoUrl} alt={profile.name} width={240} height={240} unoptimized />
+                ) : (
+                  <span>{getInitials(profile.name)}</span>
+                )}
+              </div>
+              <p className="resume-name">{profile.name}</p>
+              <p>{profile.role}</p>
+              <dl>
+                <div><dt>Location</dt><dd>{profile.location}</dd></div>
+                <div><dt>Email</dt><dd>{profile.email}</dd></div>
+                <div><dt>Focus</dt><dd>Web, data, networks &amp; hardware</dd></div>
+                {(profile.details ?? []).map((detail, index) => (
+                  <div key={`${detail.label}-${index}`}>
+                    <dt>{detail.label}</dt>
+                    <dd>{detail.value}</dd>
+                  </div>
+                ))}
+              </dl>
+            </aside>
+            <div className="resume-content">
+              <article className="resume-block">
+                <h3>My introduction</h3>
+                <p>{profile.description}</p>
+              </article>
+              <article className="resume-block">
+                <h3>What drives me</h3>
+                <div className="resume-entry">
+                  <div>
+                    <strong>Continuous growth</strong>
+                    <span>I enjoy learning new tools and improving my work through every project.</span>
+                  </div>
+                  <time>Mindset</time>
+                </div>
+              </article>
+              <article className="resume-block">
+                <h3>What I enjoy building</h3>
+                <div className="resume-entry">
+                  <div>
+                    <strong>Useful digital systems</strong>
+                    <span>Web applications and databases that solve practical problems.</span>
+                  </div>
+                  <time>Build</time>
+                </div>
+                <div className="resume-entry">
+                  <div>
+                    <strong>Connected systems</strong>
+                    <span>Network designs that improve communication and understanding.</span>
+                  </div>
+                  <time>Explore</time>
+                </div>
+                <div className="resume-entry">
+                  <div>
+                    <strong>Hands-on technology</strong>
+                    <span>Hardware prototypes that bring code and electronics together.</span>
+                  </div>
+                  <time>Create</time>
+                </div>
+              </article>
+            </div>
+          </div>
+        </section>
+
+        <section className="tour-section" id="tour">
+          <div className="section-heading">
+            <div>
+              <p className="eyebrow"><span /> Educational tour</p>
+              <h2>Tour memories</h2>
+            </div>
+            <p>Explore my educational tour as a small solar system. Click any photo planet to zoom in.</p>
+          </div>
+
+          <div className="gallery-room tour-solar-system" aria-label="Educational tour photo solar system">
+            <div className="tour-orbit tour-orbit-one" aria-hidden="true" />
+            <div className="tour-orbit tour-orbit-two" aria-hidden="true" />
+            <div className="tour-orbit tour-orbit-three" aria-hidden="true" />
+            <div className="tour-sun" aria-hidden="true">
+              <span>TOUR</span>
+              <b>JOURNAL</b>
+            </div>
+            {adminAuthenticated && (
+              <button className="gallery-add-button" onClick={() => tourInput.current?.click()}>
+                Add tour photos <span>＋</span>
+              </button>
+            )}
+            <div className="tour-planets">
+              {tourPhotos.map((photo, index) => {
+                const orbit = Math.floor(index / 8);
+                const point = TOUR_ORBIT_POINTS[(index % 8) * 2 + (orbit % 2)];
+                const orbitScale = 1 + Math.floor(orbit / 2) * 0.05;
+                const left = Math.max(18, Math.min(82, 50 + (point.left - 50) * orbitScale));
+                const top = Math.max(16, Math.min(84, 50 + (point.top - 50) * orbitScale));
+                return (
+                  <button
+                    className={`tour-photo-planet tour-photo-planet-${index % 4}${photo.aspect === "landscape" ? " is-landscape" : ""}`}
+                    key={photo.id}
+                    style={{ left: `${left}%`, top: `${top}%` }}
+                    onClick={() => setZoomedPhoto(photo)}
+                    aria-label={`Zoom in on ${photo.title}`}
+                  >
+                    <Image src={photo.url} alt="" width={180} height={180} unoptimized />
+                    <span className="tour-photo-title">{photo.title}</span>
+                  </button>
+                );
+              })}
+              {tourPhotos.length === 0 && (
+                <div className="empty-gallery">
+                  <span>No tour photos yet</span>
+                  <p>{adminAuthenticated ? "Use Add tour photos to place your first memory in orbit." : "Tour photographs will appear here as photo planets."}</p>
+                </div>
+              )}
+            </div>
+            <div className="room-hint"><span>✦</span> Click a photo planet to zoom <span>✦</span></div>
+          </div>
+          {adminAuthenticated && (
+            <input ref={tourInput} type="file" accept="image/jpeg,image/png,image/webp,image/avif,image/gif" multiple onChange={addTourPhotos} hidden />
+          )}
+        </section>
+
+        <section className="projects-section" id="projects">
+          <div className="section-heading">
+            <div>
+              <p className="eyebrow"><span /> Selected work</p>
+              <h2>Featured projects</h2>
+            </div>
+            <div className="project-tabs" aria-label="Project categories">
+              {(["All", ...PROJECT_CATEGORIES] as CategoryFilter[]).map((tab) => (
+                <button
+                  key={tab}
+                  className={activeTab === tab ? "active" : ""}
+                  onClick={() => setActiveTab(tab)}
+                >
+                  {tab}
+                </button>
+              ))}
+            </div>
+          </div>
+
+          <div className="projects-grid">
+            {filteredProjects.map((project, index) => (
+              <article className={`project-card project-${project.accent}`} key={project.id}>
+                <div className="project-index">{String(index + 1).padStart(2, "0")}</div>
+                <div className="project-visual">
+                  <div className="project-rings"><i /><i /><i /></div>
+                  <span>{project.category === "Hardware" ? "HW" : project.category === "Networking" ? "NET" : "DEV"}</span>
+                </div>
+                <p>{project.category}</p>
+                <h3>{project.title}</h3>
+                <span className="project-description">{project.description}</span>
+                <div className="project-footer">
+                  <div>{project.tech.map((item) => <i key={item}>{item}</i>)}</div>
+                  {project.github && <a href={project.github} target="_blank" rel="noreferrer" aria-label={`View ${project.title}`}>↗</a>}
+                </div>
+              </article>
+            ))}
+            {filteredProjects.length === 0 && <p className="empty-projects">No projects in this category yet.</p>}
+          </div>
+        </section>
+
+        <section className="skills-section">
+          <div className="section-heading">
+            <div>
+              <p className="eyebrow"><span /> Capability map</p>
+              <h2>Technical skills</h2>
+            </div>
+          </div>
+          <div className="skills-grid">
+            {portfolio.skills.map(({ group, items }, index) => (
+              <article key={group}>
+                <div className="skill-head"><span>{String(index + 1).padStart(2, "0")}</span><b>{group}</b></div>
+                <ul>
+                  {items.map((item) => <li key={item}><i />{item}</li>)}
+                </ul>
+              </article>
+            ))}
+          </div>
+        </section>
+
+        <section className="contact-section" id="contact">
+          <div className="contact-glow" />
+          <p className="eyebrow"><span /> Open for opportunities</p>
+          <h2>Let&apos;s work<br /><em>and build together.</em></h2>
+          <div className="contact-actions">
+            <a className="button-primary" href={`mailto:${profile.email}`}>Send an email <span>↗</span></a>
+            <a className="button-quiet" href="https://github.com/yourusername" target="_blank" rel="noreferrer">GitHub profile <span>↗</span></a>
+          </div>
+        </section>
       </main>
+
+      {pinPromptOpen && (
+        <div className="editor-overlay" role="dialog" aria-modal="true" aria-labelledby="pin-title">
+          <button className="editor-backdrop" onClick={() => setPinPromptOpen(false)} aria-label="Close PIN prompt" />
+          <section className="editor-panel pin-panel">
+            <header className="editor-header">
+              <div>
+                <p className="eyebrow"><span /> Owner access</p>
+                <h2 id="pin-title">Confirm it&apos;s you</h2>
+              </div>
+              <button onClick={() => setPinPromptOpen(false)} aria-label="Close PIN prompt">×</button>
+            </header>
+            {adminConfigured ? (
+              <form className="profile-editor" onSubmit={authenticateOwner}>
+                <p className="pin-explanation">Enter your private portfolio PIN to manage content. Visitors can view the portfolio but cannot make changes.</p>
+                <label>
+                  Owner PIN
+                  <input
+                    type="password"
+                    value={pinEntry}
+                    onChange={(event) => setPinEntry(event.target.value)}
+                    autoComplete="current-password"
+                    required
+                    autoFocus
+                  />
+                </label>
+                <button className="editor-save" type="submit">Unlock editor</button>
+              </form>
+            ) : (
+              <div className="profile-editor">
+                <p className="pin-explanation">Owner-only editing is not configured yet. Add the server settings and run the Supabase setup in the README before enabling shared edits.</p>
+              </div>
+            )}
+            {editorMessage && <p className="editor-message is-error" role="alert">{editorMessage}</p>}
+            {storageMode === "local" && adminConfigured && (
+              <p className="editor-message is-local" role="status">Local mode saves edits and photos in this browser only. Configure Supabase to share them with visitors.</p>
+            )}
+          </section>
+        </div>
+      )}
+
+      {editorOpen && adminAuthenticated && (
+        <div className="editor-overlay" role="dialog" aria-modal="true" aria-labelledby="editor-title">
+          <button className="editor-backdrop" onClick={() => setEditorOpen(false)} aria-label="Close portfolio editor" />
+          <section className="editor-panel">
+            <header className="editor-header">
+              <div>
+                <p className="eyebrow"><span /> Owner controls</p>
+                <h2 id="editor-title">Edit your portfolio</h2>
+              </div>
+              <div className="editor-header-actions">
+                <button className="editor-signout" onClick={() => void signOut()}>Sign out</button>
+                <button onClick={() => setEditorOpen(false)} aria-label="Close editor">×</button>
+              </div>
+            </header>
+
+            <form className="profile-editor" onSubmit={saveProfile}>
+              <h3>About you</h3>
+              <label>
+                Name
+                <input value={profileDraft.name} onChange={(event) => updateProfileDraft("name", event.target.value)} required />
+              </label>
+              <label>
+                Role
+                <input value={profileDraft.role} onChange={(event) => updateProfileDraft("role", event.target.value)} />
+              </label>
+              <label>
+                Introduction
+                <textarea value={profileDraft.description} onChange={(event) => updateProfileDraft("description", event.target.value)} rows={4} />
+              </label>
+              <div className="editor-field-row">
+                <label>
+                  Email
+                  <input type="email" value={profileDraft.email} onChange={(event) => updateProfileDraft("email", event.target.value)} />
+                </label>
+                <label>
+                  Location
+                  <input value={profileDraft.location} onChange={(event) => updateProfileDraft("location", event.target.value)} />
+                </label>
+              </div>
+              <section className="profile-details-editor" aria-label="Additional profile details">
+                <div className="profile-detail-heading">
+                  <div>
+                    <h4>Additional details</h4>
+                    <p>Add age, education, interests, or anything else you want visitors to know.</p>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={addProfileDetail}
+                    disabled={(profileDraft.details?.length ?? 0) >= 20}
+                  >
+                    ＋ Add detail
+                  </button>
+                </div>
+                {(profileDraft.details ?? []).map((detail, index) => (
+                  <div className="profile-detail-row" key={`profile-detail-${index}`}>
+                    <label>
+                      Detail
+                      <input
+                        value={detail.label}
+                        onChange={(event) => updateProfileDetail(index, { label: event.target.value })}
+                        maxLength={80}
+                        placeholder="Age"
+                        required
+                      />
+                    </label>
+                    <label>
+                      Information
+                      <input
+                        value={detail.value}
+                        onChange={(event) => updateProfileDetail(index, { value: event.target.value })}
+                        maxLength={500}
+                        placeholder="Your information"
+                        required
+                      />
+                    </label>
+                    <button
+                      className="profile-detail-remove"
+                      type="button"
+                      onClick={() => removeProfileDetail(index)}
+                      aria-label={`Remove ${detail.label || "profile detail"}`}
+                    >
+                      Remove
+                    </button>
+                  </div>
+                ))}
+              </section>
+              <div className="profile-photo-controls">
+                <button type="button" onClick={() => profileInput.current?.click()}>Change profile photo</button>
+                {profile.photoUrl && <button type="button" onClick={() => void removeProfilePhoto()}>Remove profile photo</button>}
+              </div>
+              <button className="editor-save" type="submit">Save profile</button>
+            </form>
+
+            <form className="project-manager" onSubmit={saveProjectsAndSkills}>
+              <div className="photo-manager-heading">
+                <div>
+                  <h3>Featured projects</h3>
+                  <p>Update, add, or remove projects shown to visitors.</p>
+                </div>
+                <button type="button" onClick={addProject}>＋ Add project</button>
+              </div>
+              {projectsDraft.map((project) => (
+                <article className="project-edit-card" key={project.id}>
+                  <label>
+                    Project title
+                    <input value={project.title} onChange={(event) => updateProject(project.id, { title: event.target.value })} required />
+                  </label>
+                  <label>
+                    Category
+                    <select
+                      value={project.category}
+                      onChange={(event) => {
+                        const category = PROJECT_CATEGORIES.find((item) => item === event.target.value);
+                        if (category) updateProject(project.id, { category });
+                      }}
+                    >
+                      {PROJECT_CATEGORIES.map((category) => <option key={category}>{category}</option>)}
+                    </select>
+                  </label>
+                  <label>
+                    Description
+                    <textarea value={project.description} onChange={(event) => updateProject(project.id, { description: event.target.value })} rows={3} />
+                  </label>
+                  <label>
+                    Technologies (comma separated)
+                    <input value={project.tech.join(", ")} onChange={(event) => updateProject(project.id, { tech: event.target.value.split(",").map((item) => item.trim()).filter(Boolean) })} />
+                  </label>
+                  <label>
+                    Project link
+                    <input type="url" value={project.github} onChange={(event) => updateProject(project.id, { github: event.target.value })} placeholder="https://..." />
+                  </label>
+                  <button className="project-remove-button" type="button" onClick={() => setProjectsDraft((projects) => projects.filter((item) => item.id !== project.id))}>Remove project</button>
+                </article>
+              ))}
+
+              <div className="photo-manager-heading skills-editor-heading">
+                <div>
+                  <h3>Skills</h3>
+                  <p>Keep skill names comma-separated.</p>
+                </div>
+                <button type="button" onClick={addSkillGroup}>＋ Add group</button>
+              </div>
+              {skillsDraft.map((group, index) => (
+                <div className="skill-edit-row" key={`${group.group}-${index}`}>
+                  <label>
+                    Group name
+                    <input value={group.group} onChange={(event) => updateSkillGroup(index, { group: event.target.value })} required />
+                  </label>
+                  <label>
+                    Skills
+                    <input value={group.items.join(", ")} onChange={(event) => updateSkillGroup(index, { items: event.target.value.split(",").map((item) => item.trim()).filter(Boolean) })} />
+                  </label>
+                  <button className="project-remove-button" type="button" onClick={() => setSkillsDraft((groups) => groups.filter((_, itemIndex) => itemIndex !== index))}>Remove</button>
+                </div>
+              ))}
+              <button className="editor-save" type="submit">Save projects and skills</button>
+            </form>
+
+            <section className="photo-manager">
+              <div className="photo-manager-heading">
+                <div>
+                  <h3>Tour photos</h3>
+                  <p>{storageMode === "local" ? "Saved in this browser only. Add up to 20 photos per upload." : "Shared with visitors. Add up to 20 photos per upload; each image can be up to 20 MB."}</p>
+                </div>
+                <button type="button" onClick={() => tourInput.current?.click()}>＋ Add photos</button>
+              </div>
+              {tourPhotos.length === 0 ? (
+                <p className="photo-manager-empty">No tour photos added yet.</p>
+              ) : (
+                <ul>
+                  {tourPhotos.map((photo) => (
+                    <li key={photo.id}>
+                      <Image src={photo.url} alt="" width={72} height={54} unoptimized />
+                      <label>
+                        Photo title
+                        <input
+                          value={photo.title}
+                          onChange={(event) => setPortfolio((current) => ({
+                            ...current,
+                            photos: current.photos.map((item) => item.id === photo.id ? { ...item, title: event.target.value } : item),
+                          }))}
+                          onBlur={(event) => void renameTourPhoto(photo.id, event.target.value)}
+                        />
+                      </label>
+                      <button type="button" onClick={() => void deleteTourPhoto(photo.id)} aria-label={`Delete ${photo.title}`}>Delete</button>
+                    </li>
+                  ))}
+                </ul>
+              )}
+            </section>
+            {storageMode === "local" && (
+              <p className="editor-message is-local" role="status">Local mode: your edits and photos are saved in this browser only. Configure Supabase to publish them to all visitors.</p>
+            )}
+            {editorMessage && (
+              <p className={`editor-message ${/Could not|not configured|failed|invalid|Enter the owner PIN|Request failed/i.test(editorMessage) ? "is-error" : ""}`} role="status">
+                {editorMessage}
+              </p>
+            )}
+          </section>
+        </div>
+      )}
+
+      {cropSession && (
+        <div className="photo-crop-overlay" role="dialog" aria-modal="true" aria-labelledby="crop-title">
+          <button
+            className="photo-crop-backdrop"
+            onClick={closePhotoCrop}
+            aria-label="Cancel photo crop"
+            disabled={cropBusy}
+          />
+          <section className="photo-crop-panel">
+            <header className="photo-crop-header">
+              <div>
+                <p className="eyebrow"><span /> Photo preparation</p>
+                <h2 id="crop-title">{cropSession.kind === "profile" ? "Crop your profile photo" : "Crop tour photo"}</h2>
+                {cropSession.kind === "gallery" && cropSession.files.length > 1 && (
+                  <p className="photo-crop-progress">Photo {cropSession.index + 1} of {cropSession.files.length}</p>
+                )}
+              </div>
+              <button type="button" onClick={closePhotoCrop} aria-label="Cancel photo crop" disabled={cropBusy}>×</button>
+            </header>
+            <div
+              className={`photo-crop-preview${cropSession.aspect === "landscape" ? " is-landscape" : ""}`}
+              ref={cropFrame}
+              onPointerDown={onCropPointerDown}
+              onPointerMove={onCropPointerMove}
+              onPointerUp={onCropPointerEnd}
+              onPointerCancel={onCropPointerEnd}
+              aria-label="Drag to reposition the crop"
+            >
+              <Image
+                ref={cropImage}
+                src={cropSession.sourceUrl}
+                alt="Photo crop preview"
+                width={1200}
+                height={1200}
+                unoptimized
+                draggable={false}
+                onLoad={() => setCropReady(true)}
+                style={{
+                  transform: `translate(${cropSession.offsetX}px, ${cropSession.offsetY}px) scale(${cropSession.zoom})`,
+                }}
+              />
+              <span className="photo-crop-frame" aria-hidden="true" />
+            </div>
+            <p className="photo-crop-help">
+              Drag the photo to reposition it, then adjust the zoom.
+              {cropSession.kind === "profile" ? " Profile photos use a square crop." : " Choose square or landscape for this tour photo."}
+            </p>
+            {cropSession.kind === "gallery" && (
+              <>
+                <label className="photo-crop-title">
+                  Photo name
+                  <input
+                    value={cropSession.titles[cropSession.index]}
+                    onChange={(event) => {
+                      const title = event.target.value;
+                      setCropSession((current) => current
+                        ? {
+                          ...current,
+                          titles: current.titles.map((item, index) => index === current.index ? title : item),
+                        }
+                        : current);
+                    }}
+                    maxLength={240}
+                    required
+                    autoComplete="off"
+                  />
+                </label>
+                <div className="photo-crop-aspect" aria-label="Tour photo crop shape">
+                  <button
+                    type="button"
+                    aria-pressed={cropSession.aspect === "square"}
+                    onClick={() => setCropSession((current) => current
+                      ? { ...current, aspect: "square", offsetX: 0, offsetY: 0 }
+                      : current)}
+                    disabled={!cropReady || cropBusy}
+                  >
+                    Square
+                  </button>
+                  <button
+                    type="button"
+                    aria-pressed={cropSession.aspect === "landscape"}
+                    onClick={() => setCropSession((current) => current
+                      ? { ...current, aspect: "landscape", offsetX: 0, offsetY: 0 }
+                      : current)}
+                    disabled={!cropReady || cropBusy}
+                  >
+                    Landscape 16:9
+                  </button>
+                </div>
+              </>
+            )}
+            <label className="photo-crop-zoom">
+              Zoom
+              <input
+                type="range"
+                min="1"
+                max="3"
+                step="0.01"
+                value={cropSession.zoom}
+                onChange={(event) => setCropSession((current) => current
+                  ? { ...current, zoom: Number(event.target.value) }
+                  : current)}
+                disabled={!cropReady || cropBusy}
+              />
+            </label>
+            {cropError && <p className="photo-crop-error" role="alert">{cropError}</p>}
+            {editorMessage && <p className="photo-crop-error" role="status">{editorMessage}</p>}
+            <div className="photo-crop-actions">
+              <button type="button" onClick={closePhotoCrop} disabled={cropBusy}>Cancel</button>
+              <button
+                type="button"
+                onClick={() => setCropSession((current) => current ? { ...current, offsetX: 0, offsetY: 0, zoom: 1 } : current)}
+                disabled={!cropReady || cropBusy}
+              >
+                Reset crop
+              </button>
+              <button type="button" onClick={() => void applyPhotoCrop()} disabled={!cropReady || cropBusy}>
+                {cropBusy
+                  ? "Saving…"
+                  : cropSession.kind === "profile"
+                    ? "Crop and save"
+                    : cropSession.index + 1 < cropSession.files.length
+                      ? "Crop and continue"
+                      : cropSession.files.length > 1
+                        ? "Crop and add photos"
+                        : "Crop and add photo"}
+              </button>
+            </div>
+          </section>
+        </div>
+      )}
+
+      {zoomedPhoto && (
+        <div className="photo-lightbox" role="dialog" aria-modal="true" aria-label={zoomedPhoto.title}>
+          <button className="lightbox-backdrop" onClick={() => setZoomedPhoto(null)} aria-label="Close photo" />
+          <div className="lightbox-frame">
+            <button className="lightbox-close" onClick={() => setZoomedPhoto(null)} aria-label="Close photo">×</button>
+            <Image src={zoomedPhoto.url} alt={zoomedPhoto.title} width={1600} height={1200} unoptimized />
+            <p>{zoomedPhoto.title}</p>
+          </div>
+        </div>
+      )}
+
+      <footer>
+        <a className="brand" href="#top"><span>EY</span><b>{profile.name}</b></a>
+        <p>© 2026 {profile.name}</p>
+        <a href="#top">Back to top ↑</a>
+      </footer>
     </div>
   );
 }
