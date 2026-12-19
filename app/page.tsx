@@ -32,6 +32,7 @@ interface PhotoCropSession {
   aspect: "square" | "landscape";
   index: number;
   completed: File[];
+  uploaded: number;
   sourceUrl: string;
   zoom: number;
   offsetX: number;
@@ -48,17 +49,10 @@ interface CropDragState {
 
 const PROJECT_CATEGORIES: ProjectCategory[] = ["Web & Database", "Networking", "Hardware"];
 const MAX_PHOTO_SIZE = 20 * 1024 * 1024;
-const MAX_PHOTOS_PER_UPLOAD = 20;
-const TOUR_ORBIT_POINTS = [
-  { left: 50, top: 16 }, { left: 63, top: 18 },
-  { left: 76, top: 26 }, { left: 84, top: 38 },
-  { left: 86, top: 50 }, { left: 84, top: 62 },
-  { left: 76, top: 74 }, { left: 63, top: 82 },
-  { left: 50, top: 84 }, { left: 37, top: 82 },
-  { left: 24, top: 74 }, { left: 16, top: 62 },
-  { left: 14, top: 50 }, { left: 16, top: 38 },
-  { left: 24, top: 26 }, { left: 37, top: 18 },
-] as const;
+const MAX_PHOTOS_PER_UPLOAD = 100;
+const MAX_TOTAL_PHOTOS = 500;
+const MAX_FILES_PER_SERVER_UPLOAD = 20;
+const MAX_TOTAL_SERVER_UPLOAD_SIZE = 40 * 1024 * 1024;
 
 function getInitials(name: string): string {
   const parts = name.trim().split(/\s+/).filter(Boolean);
@@ -107,7 +101,10 @@ export default function Portfolio() {
   const [adminConfigured, setAdminConfigured] = useState(false);
   const [storageMode, setStorageMode] = useState<"loading" | "local" | "shared">("loading");
   const [editorMessage, setEditorMessage] = useState("");
+  const [tourInputError, setTourInputError] = useState("");
   const [zoomedPhoto, setZoomedPhoto] = useState<TourPhoto | null>(null);
+  const [tourIndex, setTourIndex] = useState(0);
+  const [tourPhotoAspects, setTourPhotoAspects] = useState<Record<string, "square" | "landscape">>({});
   const [cropSession, setCropSession] = useState<PhotoCropSession | null>(null);
   const [cropReady, setCropReady] = useState(false);
   const [cropBusy, setCropBusy] = useState(false);
@@ -118,13 +115,47 @@ export default function Portfolio() {
   const cropImage = useRef<HTMLImageElement>(null);
   const cropSourceUrl = useRef<string | null>(null);
   const cropDrag = useRef<CropDragState | null>(null);
+  const tourSwipeStart = useRef<number | null>(null);
+  const tourSwipeHandled = useRef(false);
   const localObjectUrls = useRef(new Set<string>());
 
   const profile = portfolio.profile;
   const tourPhotos = portfolio.photos;
+  const safeTourIndex = tourPhotos.length === 0 ? 0 : Math.min(tourIndex, tourPhotos.length - 1);
+  const currentTourPhoto = tourPhotos[safeTourIndex] ?? null;
+  const previousTourPhoto = tourPhotos.length > 1 ? tourPhotos[(safeTourIndex - 1 + tourPhotos.length) % tourPhotos.length] : null;
+  const nextTourPhoto = tourPhotos.length > 1 ? tourPhotos[(safeTourIndex + 1) % tourPhotos.length] : null;
+  const getTourPhotoAspect = (photo: TourPhoto) => tourPhotoAspects[photo.id] ?? photo.aspect ?? "square";
+  const recordTourPhotoAspect = (photoId: string, image: HTMLImageElement) => {
+    if (!image.naturalWidth || !image.naturalHeight) return;
+    const ratio = image.naturalWidth / image.naturalHeight;
+    const aspect = Math.abs(ratio - 1) <= 0.05 ? "square" : "landscape";
+    setTourPhotoAspects((current) => current[photoId] === aspect
+      ? current
+      : { ...current, [photoId]: aspect });
+  };
   const filteredProjects = activeTab === "All"
     ? portfolio.projects
     : portfolio.projects.filter((project) => project.category === activeTab);
+
+  useEffect(() => {
+    if (tourPhotos.length === 0 || zoomedPhoto || editorOpen || pinPromptOpen || cropSession) return;
+    const handleTourKey = (event: KeyboardEvent) => {
+      if (event.target instanceof HTMLElement && (
+        event.target.isContentEditable ||
+        ["INPUT", "TEXTAREA", "SELECT"].includes(event.target.tagName)
+      )) return;
+      if (event.key === "ArrowLeft") {
+        event.preventDefault();
+        setTourIndex((index) => (index - 1 + tourPhotos.length) % tourPhotos.length);
+      } else if (event.key === "ArrowRight") {
+        event.preventDefault();
+        setTourIndex((index) => (index + 1) % tourPhotos.length);
+      }
+    };
+    window.addEventListener("keydown", handleTourKey);
+    return () => window.removeEventListener("keydown", handleTourKey);
+  }, [tourPhotos.length, zoomedPhoto, editorOpen, pinPromptOpen, cropSession]);
 
   useEffect(() => {
     let cancelled = false;
@@ -324,8 +355,16 @@ export default function Portfolio() {
   };
 
   const beginPhotoCrop = (files: File[], kind: CropKind) => {
+    const rejectSelection = (message: string) => {
+      setEditorMessage(message);
+      if (kind === "gallery") setTourInputError(message);
+    };
     if (files.length > MAX_PHOTOS_PER_UPLOAD) {
-      setEditorMessage(`Choose no more than ${MAX_PHOTOS_PER_UPLOAD} photos at a time.`);
+      rejectSelection(`Choose no more than ${MAX_PHOTOS_PER_UPLOAD} photos at a time.`);
+      return;
+    }
+    if (kind === "gallery" && portfolio.photos.length + files.length > MAX_TOTAL_PHOTOS) {
+      rejectSelection(`The gallery can contain up to ${MAX_TOTAL_PHOTOS} photos.`);
       return;
     }
     const invalidFile = files.find((file) =>
@@ -334,10 +373,11 @@ export default function Portfolio() {
       file.size > MAX_PHOTO_SIZE,
     );
     if (invalidFile) {
-      setEditorMessage(`"${invalidFile.name}" is not a supported image or exceeds the 20 MB limit.`);
+      rejectSelection(`"${invalidFile.name}" is not a supported image or exceeds the 20 MB limit.`);
       return;
     }
     setEditorMessage("");
+    if (kind === "gallery") setTourInputError("");
     if (cropSourceUrl.current) URL.revokeObjectURL(cropSourceUrl.current);
     const sourceUrl = URL.createObjectURL(files[0]);
     cropSourceUrl.current = sourceUrl;
@@ -351,6 +391,7 @@ export default function Portfolio() {
       aspect: "square",
       index: 0,
       completed: [],
+      uploaded: 0,
       sourceUrl,
       zoom: 1,
       offsetX: 0,
@@ -446,6 +487,7 @@ export default function Portfolio() {
     files: File[],
     aspect: "square" | "landscape",
     titles: string[],
+    uploadedCount: number,
   ): Promise<boolean> => {
     try {
       if (titles.length !== files.length || titles.some((title) => !title.trim() || title.trim().length > 240)) {
@@ -478,17 +520,47 @@ export default function Portfolio() {
         return true;
       }
       if (storageMode !== "shared") throw new Error("Portfolio storage is still loading. Please try again.");
-      const formData = new FormData();
-      formData.set("kind", "gallery");
-      formData.set("aspect", aspect);
-      files.forEach((file) => formData.append("files", file));
-      titles.forEach((title) => formData.append("titles", title.trim()));
-      const { portfolio: saved, warning } = await readPortfolioResponse(await fetch("/api/portfolio/photos", {
-        method: "POST",
-        body: formData,
-      }));
-      setPortfolio(saved);
-      setEditorMessage(warning ?? `${files.length} photo${files.length === 1 ? "" : "s"} published for all visitors.`);
+      let chunk: number[] = [];
+      let chunkSize = 0;
+      const chunks: number[][] = [];
+      for (let index = uploadedCount; index < files.length; index += 1) {
+        const file = files[index];
+        if (file.size > MAX_PHOTO_SIZE) {
+          throw new Error(`"${file.name}" exceeds the 20 MB upload limit after cropping.`);
+        }
+        if (chunk.length > 0 && (
+          chunk.length >= MAX_FILES_PER_SERVER_UPLOAD ||
+          chunkSize + file.size > MAX_TOTAL_SERVER_UPLOAD_SIZE
+        )) {
+          chunks.push(chunk);
+          chunk = [];
+          chunkSize = 0;
+        }
+        chunk.push(index);
+        chunkSize += file.size;
+      }
+      if (chunk.length > 0) chunks.push(chunk);
+
+      for (const indexes of chunks) {
+        const formData = new FormData();
+        formData.set("kind", "gallery");
+        formData.set("aspect", aspect);
+        indexes.forEach((index) => {
+          formData.append("files", files[index]);
+          formData.append("titles", titles[index].trim());
+        });
+        const { portfolio: saved, warning } = await readPortfolioResponse(await fetch("/api/portfolio/photos", {
+          method: "POST",
+          body: formData,
+        }));
+        setPortfolio(saved);
+        const uploaded = indexes[indexes.length - 1] + 1;
+        setCropSession((current) => current ? { ...current, uploaded } : current);
+        setEditorMessage(warning ?? `${uploaded} of ${files.length} photos published for all visitors.`);
+      }
+      if (storageMode === "shared") {
+        setEditorMessage(`${files.length} photo${files.length === 1 ? "" : "s"} published for all visitors.`);
+      }
       return true;
     } catch (error) {
       setEditorMessage(error instanceof Error ? error.message : "Could not upload the selected photos.");
@@ -557,7 +629,7 @@ export default function Portfolio() {
 
       const uploaded = cropSession.kind === "profile"
         ? await uploadProfilePhoto(croppedFile)
-        : await uploadTourPhotos(completed, cropSession.aspect, cropSession.titles);
+        : await uploadTourPhotos(completed, cropSession.aspect, cropSession.titles, cropSession.uploaded);
       if (uploaded) {
         closePhotoCrop();
       } else {
@@ -742,7 +814,7 @@ export default function Portfolio() {
             <h2 className="hero-role">{profile.role}</h2>
             <p className="hero-lead">{profile.description}</p>
             <div className="hero-actions">
-              <a className="button-primary" href="#projects">Explore my work <span>↗</span></a>
+              <a className="button-primary" href="#projects">View projects <span>↗</span></a>
               <a className="button-quiet" href="#tour">View tour journal <span>↓</span></a>
             </div>
           </div>
@@ -891,53 +963,144 @@ export default function Portfolio() {
               <p className="eyebrow"><span /> Educational tour</p>
               <h2>Tour memories</h2>
             </div>
-            <p>Explore my educational tour as a small solar system. Click any photo planet to zoom in.</p>
+            <p>Step into a cosmic gallery of tour memories. Select a frame, or browse with the arrows.</p>
           </div>
 
-          <div className="gallery-room tour-solar-system" aria-label="Educational tour photo solar system">
-            <div className="tour-orbit tour-orbit-one" aria-hidden="true" />
-            <div className="tour-orbit tour-orbit-two" aria-hidden="true" />
-            <div className="tour-orbit tour-orbit-three" aria-hidden="true" />
-            <div className="tour-sun" aria-hidden="true">
-              <span>TOUR</span>
-              <b>JOURNAL</b>
-            </div>
+          <div className="gallery-room tour-slider" aria-label="Educational tour photo museum">
             {adminAuthenticated && (
               <button className="gallery-add-button" onClick={() => tourInput.current?.click()}>
                 Add tour photos <span>＋</span>
               </button>
             )}
-            <div className="tour-planets">
-              {tourPhotos.map((photo, index) => {
-                const orbit = Math.floor(index / 8);
-                const point = TOUR_ORBIT_POINTS[(index % 8) * 2 + (orbit % 2)];
-                const orbitScale = 1 + Math.floor(orbit / 2) * 0.05;
-                const left = Math.max(18, Math.min(82, 50 + (point.left - 50) * orbitScale));
-                const top = Math.max(16, Math.min(84, 50 + (point.top - 50) * orbitScale));
-                return (
+            {currentTourPhoto ? (
+              <div className="tour-gallery-stage">
+                {previousTourPhoto && (
                   <button
-                    className={`tour-photo-planet tour-photo-planet-${index % 4}${photo.aspect === "landscape" ? " is-landscape" : ""}`}
-                    key={photo.id}
-                    style={{ left: `${left}%`, top: `${top}%` }}
-                    onClick={() => setZoomedPhoto(photo)}
-                    aria-label={`Zoom in on ${photo.title}`}
+                    className={`tour-side-frame tour-side-frame-prev is-${getTourPhotoAspect(previousTourPhoto)}`}
+                    type="button"
+                    onClick={() => setTourIndex((safeTourIndex - 1 + tourPhotos.length) % tourPhotos.length)}
+                    aria-label={`View previous photo: ${previousTourPhoto.title}`}
                   >
-                    <Image src={photo.url} alt="" width={180} height={180} unoptimized />
-                    <span className="tour-photo-title">{photo.title}</span>
+                    <Image
+                      src={previousTourPhoto.url}
+                      alt=""
+                      width={500}
+                      height={350}
+                      unoptimized
+                      onLoad={(event) => recordTourPhotoAspect(previousTourPhoto.id, event.currentTarget)}
+                    />
+                    <span>{previousTourPhoto.title}</span>
                   </button>
-                );
-              })}
-              {tourPhotos.length === 0 && (
-                <div className="empty-gallery">
-                  <span>No tour photos yet</span>
-                  <p>{adminAuthenticated ? "Use Add tour photos to place your first memory in orbit." : "Tour photographs will appear here as photo planets."}</p>
+                )}
+                {nextTourPhoto && (
+                  <button
+                    className={`tour-side-frame tour-side-frame-next is-${getTourPhotoAspect(nextTourPhoto)}`}
+                    type="button"
+                    onClick={() => setTourIndex((safeTourIndex + 1) % tourPhotos.length)}
+                    aria-label={`View next photo: ${nextTourPhoto.title}`}
+                  >
+                    <Image
+                      src={nextTourPhoto.url}
+                      alt=""
+                      width={500}
+                      height={350}
+                      unoptimized
+                      onLoad={(event) => recordTourPhotoAspect(nextTourPhoto.id, event.currentTarget)}
+                    />
+                    <span>{nextTourPhoto.title}</span>
+                  </button>
+                )}
+                <div
+                  className={`tour-slide is-${getTourPhotoAspect(currentTourPhoto)}`}
+                  key={currentTourPhoto.id}
+                  onPointerDown={(event) => {
+                    tourSwipeStart.current = event.clientX;
+                    tourSwipeHandled.current = false;
+                  }}
+                  onPointerUp={(event) => {
+                    if (tourSwipeStart.current === null) return;
+                    const distance = event.clientX - tourSwipeStart.current;
+                    tourSwipeStart.current = null;
+                    if (Math.abs(distance) < 40) return;
+                    tourSwipeHandled.current = true;
+                    window.setTimeout(() => {
+                      tourSwipeHandled.current = false;
+                    }, 0);
+                    setTourIndex((index) => distance > 0
+                      ? (index - 1 + tourPhotos.length) % tourPhotos.length
+                      : (index + 1) % tourPhotos.length);
+                  }}
+                  onPointerCancel={() => {
+                    tourSwipeStart.current = null;
+                    tourSwipeHandled.current = false;
+                  }}
+                >
+                  <button
+                    className="tour-slide-image"
+                    onClick={() => {
+                      if (tourSwipeHandled.current) {
+                        tourSwipeHandled.current = false;
+                        return;
+                      }
+                      setZoomedPhoto(currentTourPhoto);
+                    }}
+                    aria-label={`Zoom in on ${currentTourPhoto.title}`}
+                  >
+                    <Image
+                      src={currentTourPhoto.url}
+                      alt={currentTourPhoto.title}
+                      width={1600}
+                      height={1000}
+                      unoptimized
+                      onLoad={(event) => recordTourPhotoAspect(currentTourPhoto.id, event.currentTarget)}
+                    />
+                  </button>
+                  <div className="tour-slide-caption">
+                    <span>{String(safeTourIndex + 1).padStart(2, "0")} / {String(tourPhotos.length).padStart(2, "0")}</span>
+                    <p>{currentTourPhoto.title}</p>
+                  </div>
                 </div>
-              )}
-            </div>
-            <div className="room-hint"><span>✦</span> Click a photo planet to zoom <span>✦</span></div>
+                <button
+                  className="tour-slide-arrow tour-slide-prev"
+                  type="button"
+                  onClick={() => setTourIndex((index) => (index - 1 + tourPhotos.length) % tourPhotos.length)}
+                  aria-label="Previous tour photo"
+                >
+                  ‹
+                </button>
+                <button
+                  className="tour-slide-arrow tour-slide-next"
+                  type="button"
+                  onClick={() => setTourIndex((index) => (index + 1) % tourPhotos.length)}
+                  aria-label="Next tour photo"
+                >
+                  ›
+                </button>
+                <div className="tour-slide-dots" aria-label="Choose a tour photo">
+                  {tourPhotos.map((photo, index) => (
+                    <button
+                      key={photo.id}
+                      type="button"
+                      className={index === safeTourIndex ? "active" : ""}
+                      onClick={() => setTourIndex(index)}
+                      aria-label={`Show tour photo ${index + 1}: ${photo.title}`}
+                      aria-current={index === safeTourIndex ? "true" : undefined}
+                    />
+                  ))}
+                </div>
+              </div>
+            ) : (
+              <div className="empty-gallery tour-empty">
+                <span>No tour photos yet</span>
+                <p>{adminAuthenticated ? "Use Add tour photos to add your first memory." : "Tour photographs will appear here."}</p>
+              </div>
+            )}
           </div>
           {adminAuthenticated && (
             <input ref={tourInput} type="file" accept="image/jpeg,image/png,image/webp,image/avif,image/gif" multiple onChange={addTourPhotos} hidden />
+          )}
+          {adminAuthenticated && tourInputError && (
+            <p className="editor-message is-error" role="alert">{tourInputError}</p>
           )}
         </section>
 
@@ -1213,7 +1376,7 @@ export default function Portfolio() {
               <div className="photo-manager-heading">
                 <div>
                   <h3>Tour photos</h3>
-                  <p>{storageMode === "local" ? "Saved in this browser only. Add up to 20 photos per upload." : "Shared with visitors. Add up to 20 photos per upload; each image can be up to 20 MB."}</p>
+                  <p>{storageMode === "local" ? "Saved in this browser only. Add up to 100 photos per batch." : "Shared with visitors. Add up to 100 photos per batch; each image can be up to 20 MB."}</p>
                 </div>
                 <button type="button" onClick={() => tourInput.current?.click()}>＋ Add photos</button>
               </div>
@@ -1268,6 +1431,11 @@ export default function Portfolio() {
                 <h2 id="crop-title">{cropSession.kind === "profile" ? "Crop your profile photo" : "Crop tour photo"}</h2>
                 {cropSession.kind === "gallery" && cropSession.files.length > 1 && (
                   <p className="photo-crop-progress">Photo {cropSession.index + 1} of {cropSession.files.length}</p>
+                )}
+                {cropSession.kind === "gallery" && cropSession.uploaded > 0 && (
+                  <p className="photo-crop-progress">
+                    {cropSession.uploaded} photo{cropSession.uploaded === 1 ? "" : "s"} saved; retry will continue with the rest.
+                  </p>
                 )}
               </div>
               <button type="button" onClick={closePhotoCrop} aria-label="Cancel photo crop" disabled={cropBusy}>×</button>
