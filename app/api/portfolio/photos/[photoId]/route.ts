@@ -21,7 +21,8 @@ export async function DELETE(
     const portfolio = await readPortfolioData();
     const path = photoId === "profile"
       ? portfolio.profile.photoPath
-      : portfolio.photos.find((photo) => photo.id === photoId)?.path;
+      : portfolio.photos.find((photo) => photo.id === photoId)?.path ??
+        portfolio.certificates?.find((certificate) => certificate.id === photoId)?.path;
     if (!path) {
       return Response.json({ error: "That photo was not found." }, { status: 404 });
     }
@@ -30,6 +31,7 @@ export async function DELETE(
       portfolio.profile = { ...portfolio.profile, photoUrl: null, photoPath: null };
     } else {
       portfolio.photos = portfolio.photos.filter((photo) => photo.id !== photoId);
+      portfolio.certificates = (portfolio.certificates ?? []).filter((certificate) => certificate.id !== photoId);
     }
     await savePortfolioData(portfolio);
 

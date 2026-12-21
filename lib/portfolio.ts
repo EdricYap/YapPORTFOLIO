@@ -10,6 +10,7 @@ export interface PortfolioProfile {
   role: string;
   description: string;
   email: string;
+  githubUrl?: string;
   location: string;
   photoUrl: string | null;
   photoPath: string | null;
@@ -19,6 +20,15 @@ export interface PortfolioProfile {
 export interface TourPhoto {
   id: string;
   title: string;
+  url: string;
+  path: string;
+  aspect?: "square" | "landscape";
+}
+
+export interface Certificate {
+  id: string;
+  title: string;
+  issuer: string;
   url: string;
   path: string;
   aspect?: "square" | "landscape";
@@ -45,6 +55,7 @@ export interface PortfolioData {
   projects: Project[];
   skills: SkillGroup[];
   photos: TourPhoto[];
+  certificates: Certificate[];
 }
 
 export const DEFAULT_PORTFOLIO: PortfolioData = {
@@ -54,6 +65,7 @@ export const DEFAULT_PORTFOLIO: PortfolioData = {
     description:
       "I design practical digital solutions through web development, database systems, computer networking, and hardware projects. I am motivated to grow through hands-on work, continuous learning, and real-world experience.",
     email: "your.email@example.com",
+    githubUrl: "https://github.com/EdricYap",
     location: "Philippines",
     photoUrl: null,
     photoPath: null,
@@ -97,6 +109,7 @@ export const DEFAULT_PORTFOLIO: PortfolioData = {
     { group: "Hardware & Tools", items: ["Arduino", "C++", "Git & GitHub", "XAMPP", "VS Code"] },
   ],
   photos: [],
+  certificates: [],
 };
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -113,18 +126,22 @@ function isSafeExternalLink(value: string) {
   }
 }
 
-function isSafeStoragePath(value: unknown, folder: "gallery" | "profile"): value is string {
+function isSafeStoragePath(value: unknown, folder: "gallery" | "profile" | "certificate"): value is string {
   return typeof value === "string" && new RegExp(`^${folder}/[a-zA-Z0-9._-]+$`).test(value);
 }
 
 export function isPortfolioData(value: unknown): value is PortfolioData {
   if (!isRecord(value) || !isRecord(value.profile)) return false;
-  const { profile, projects, skills, photos } = value;
+  const { profile, projects, skills, photos, certificates = [] } = value;
   return Boolean(
     typeof profile.name === "string" &&
       typeof profile.role === "string" &&
       typeof profile.description === "string" &&
       typeof profile.email === "string" &&
+      (profile.githubUrl === undefined || (
+        typeof profile.githubUrl === "string" &&
+        (profile.githubUrl === "" || isSafeExternalLink(profile.githubUrl))
+      )) &&
       typeof profile.location === "string" &&
       (profile.photoUrl === null || (typeof profile.photoUrl === "string" && isSafeExternalLink(profile.photoUrl))) &&
       (profile.photoPath === null || isSafeStoragePath(profile.photoPath, "profile")) &&
@@ -169,6 +186,18 @@ export function isPortfolioData(value: unknown): value is PortfolioData {
         isSafeExternalLink(photo.url) &&
         isSafeStoragePath(photo.path, "gallery") &&
         (photo.aspect === undefined || photo.aspect === "square" || photo.aspect === "landscape"),
+      ) &&
+      Array.isArray(certificates) &&
+      certificates.every((certificate) =>
+        isRecord(certificate) &&
+        typeof certificate.id === "string" &&
+        typeof certificate.title === "string" &&
+        typeof certificate.issuer === "string" &&
+        typeof certificate.url === "string" &&
+        certificate.url.length > 0 &&
+        isSafeExternalLink(certificate.url) &&
+        isSafeStoragePath(certificate.path, "certificate") &&
+        (certificate.aspect === undefined || certificate.aspect === "square" || certificate.aspect === "landscape"),
       ),
   );
 }

@@ -19,11 +19,12 @@ import {
   type ProjectCategory,
   type SkillGroup,
   type TourPhoto,
+  type Certificate,
 } from "@/lib/portfolio";
 import { loadLocalPortfolio, saveLocalPortfolio } from "@/lib/portfolio-local";
 
 type CategoryFilter = "All" | ProjectCategory;
-type CropKind = "profile" | "gallery";
+type CropKind = "profile" | "gallery" | "certificate";
 
 interface PhotoCropSession {
   files: File[];
@@ -102,7 +103,7 @@ export default function Portfolio() {
   const [storageMode, setStorageMode] = useState<"loading" | "local" | "shared">("loading");
   const [editorMessage, setEditorMessage] = useState("");
   const [tourInputError, setTourInputError] = useState("");
-  const [zoomedPhoto, setZoomedPhoto] = useState<TourPhoto | null>(null);
+  const [zoomedPhoto, setZoomedPhoto] = useState<(TourPhoto | Certificate) | null>(null);
   const [tourIndex, setTourIndex] = useState(0);
   const [tourPhotoAspects, setTourPhotoAspects] = useState<Record<string, "square" | "landscape">>({});
   const [cropSession, setCropSession] = useState<PhotoCropSession | null>(null);
@@ -111,6 +112,7 @@ export default function Portfolio() {
   const [cropError, setCropError] = useState("");
   const profileInput = useRef<HTMLInputElement>(null);
   const tourInput = useRef<HTMLInputElement>(null);
+  const certificateInput = useRef<HTMLInputElement>(null);
   const cropFrame = useRef<HTMLDivElement>(null);
   const cropImage = useRef<HTMLImageElement>(null);
   const cropSourceUrl = useRef<string | null>(null);
@@ -121,6 +123,7 @@ export default function Portfolio() {
 
   const profile = portfolio.profile;
   const tourPhotos = portfolio.photos;
+  const certificates = portfolio.certificates ?? [];
   const safeTourIndex = tourPhotos.length === 0 ? 0 : Math.min(tourIndex, tourPhotos.length - 1);
   const currentTourPhoto = tourPhotos[safeTourIndex] ?? null;
   const previousTourPhoto = tourPhotos.length > 1 ? tourPhotos[(safeTourIndex - 1 + tourPhotos.length) % tourPhotos.length] : null;
@@ -358,6 +361,7 @@ export default function Portfolio() {
     const rejectSelection = (message: string) => {
       setEditorMessage(message);
       if (kind === "gallery") setTourInputError(message);
+      if (kind === "certificate") setEditorMessage(message);
     };
     if (files.length > MAX_PHOTOS_PER_UPLOAD) {
       rejectSelection(`Choose no more than ${MAX_PHOTOS_PER_UPLOAD} photos at a time.`);
@@ -365,6 +369,10 @@ export default function Portfolio() {
     }
     if (kind === "gallery" && portfolio.photos.length + files.length > MAX_TOTAL_PHOTOS) {
       rejectSelection(`The gallery can contain up to ${MAX_TOTAL_PHOTOS} photos.`);
+      return;
+    }
+    if (kind === "certificate" && (portfolio.certificates ?? []).length + files.length > 100) {
+      rejectSelection("The certificates gallery can contain up to 100 certificates.");
       return;
     }
     const invalidFile = files.find((file) =>
@@ -488,6 +496,7 @@ export default function Portfolio() {
     aspect: "square" | "landscape",
     titles: string[],
     uploadedCount: number,
+    kind: "gallery" | "certificate" = "gallery",
   ): Promise<boolean> => {
     try {
       if (titles.length !== files.length || titles.some((title) => !title.trim() || title.trim().length > 240)) {
@@ -495,10 +504,20 @@ export default function Portfolio() {
       }
       if (storageMode === "local") {
         const photoBlobs = new Map<string, Blob>();
-        const addedPhotos = files.map((file, index): TourPhoto => {
+        const addedPhotos = files.map((file, index): TourPhoto | Certificate => {
           const id = crypto.randomUUID();
           const url = URL.createObjectURL(file);
           photoBlobs.set(id, file);
+          if (kind === "certificate") {
+            return {
+              id,
+              title: titles[index].trim(),
+              issuer: "Certificate issuer",
+              url,
+              path: `certificate/${id}`,
+              aspect,
+            };
+          }
           return {
             id,
             title: titles[index].trim(),
@@ -507,12 +526,14 @@ export default function Portfolio() {
             aspect,
           };
         });
-        const next: PortfolioData = { ...portfolio, photos: [...portfolio.photos, ...addedPhotos] };
+        const next: PortfolioData = kind === "certificate"
+          ? { ...portfolio, certificates: [...(portfolio.certificates ?? []), ...(addedPhotos as Certificate[])] }
+          : { ...portfolio, photos: [...portfolio.photos, ...(addedPhotos as TourPhoto[])] };
         try {
           await saveLocalPortfolio(next, { photoBlobs });
           addedPhotos.forEach((photo) => localObjectUrls.current.add(photo.url));
           setPortfolio(next);
-          setEditorMessage(`${files.length} photo${files.length === 1 ? "" : "s"} added to this browser.`);
+          setEditorMessage(`${files.length} ${kind === "certificate" ? "certificate" : "photo"}${files.length === 1 ? "" : "s"} added to this browser.`);
         } catch (error) {
           addedPhotos.forEach((photo) => URL.revokeObjectURL(photo.url));
           throw error;
@@ -543,7 +564,7 @@ export default function Portfolio() {
 
       for (const indexes of chunks) {
         const formData = new FormData();
-        formData.set("kind", "gallery");
+        formData.set("kind", kind);
         formData.set("aspect", aspect);
         indexes.forEach((index) => {
           formData.append("files", files[index]);
@@ -570,8 +591,10 @@ export default function Portfolio() {
 
   const applyPhotoCrop = async () => {
     if (!cropSession || !cropReady || cropBusy) return;
-    if (cropSession.kind === "gallery" && !cropSession.titles[cropSession.index]?.trim()) {
-      setCropError("Enter a name for this photo before adding it.");
+    if ((cropSession.kind === "gallery" || cropSession.kind === "certificate") && !cropSession.titles[cropSession.index]?.trim()) {
+      setCropError(cropSession.kind === "certificate"
+        ? "Enter a name for this certificate before adding it."
+        : "Enter a name for this photo before adding it.");
       return;
     }
     setCropBusy(true);
@@ -629,7 +652,13 @@ export default function Portfolio() {
 
       const uploaded = cropSession.kind === "profile"
         ? await uploadProfilePhoto(croppedFile)
-        : await uploadTourPhotos(completed, cropSession.aspect, cropSession.titles, cropSession.uploaded);
+        : await uploadTourPhotos(
+            completed,
+            cropSession.aspect,
+            cropSession.titles,
+            cropSession.uploaded,
+            cropSession.kind,
+          );
       if (uploaded) {
         closePhotoCrop();
       } else {
@@ -675,6 +704,14 @@ export default function Portfolio() {
     beginPhotoCrop(files, "gallery");
   };
 
+  const addCertificates = (event: ChangeEvent<HTMLInputElement>) => {
+    const input = event.currentTarget;
+    const files = Array.from(input.files ?? []);
+    input.value = "";
+    if (files.length === 0) return;
+    beginPhotoCrop(files, "certificate");
+  };
+
   const renameTourPhoto = async (id: string, title: string) => {
     const nextTitle = title.trim();
     if (!nextTitle) {
@@ -716,6 +753,45 @@ export default function Portfolio() {
       setEditorMessage(warning ?? "Photo removed from the shared gallery.");
     } catch (error) {
       setEditorMessage(error instanceof Error ? error.message : "Could not delete the photo.");
+    }
+  };
+
+  const updateCertificate = async (id: string, updates: Partial<Pick<Certificate, "title" | "issuer">>) => {
+    const next: PortfolioData = {
+      ...portfolio,
+      certificates: (portfolio.certificates ?? []).map((certificate) =>
+        certificate.id === id ? { ...certificate, ...updates } : certificate),
+    };
+    try {
+      await persistPortfolio(next);
+      setEditorMessage(storageMode === "local" ? "Certificate details saved." : "Certificate details saved and published.");
+    } catch (error) {
+      setEditorMessage(error instanceof Error ? error.message : "Could not save the certificate details.");
+    }
+  };
+
+  const deleteCertificate = async (id: string) => {
+    try {
+      if (storageMode === "local") {
+        const next: PortfolioData = {
+          ...portfolio,
+          certificates: (portfolio.certificates ?? []).filter((certificate) => certificate.id !== id),
+        };
+        await saveLocalPortfolio(next);
+        setPortfolio(next);
+        setZoomedPhoto((item) => item?.id === id ? null : item);
+        setEditorMessage("Certificate removed from this browser.");
+        return;
+      }
+      if (storageMode !== "shared") throw new Error("Portfolio storage is still loading. Please try again.");
+      const { portfolio: saved, warning } = await readPortfolioResponse(await fetch(`/api/portfolio/photos/${encodeURIComponent(id)}`, {
+        method: "DELETE",
+      }));
+      setPortfolio(saved);
+      setZoomedPhoto((item) => item?.id === id ? null : item);
+      setEditorMessage(warning ?? "Certificate removed.");
+    } catch (error) {
+      setEditorMessage(error instanceof Error ? error.message : "Could not delete the certificate.");
     }
   };
 
@@ -904,7 +980,7 @@ export default function Portfolio() {
               <p>{profile.role}</p>
               <dl>
                 <div><dt>Location</dt><dd>{profile.location}</dd></div>
-                <div><dt>Email</dt><dd>{profile.email}</dd></div>
+                <div><dt>Email</dt><dd><a href={`mailto:${profile.email}`}>{profile.email}</a></dd></div>
                 <div><dt>Focus</dt><dd>Web, data, networks &amp; hardware</dd></div>
                 {(profile.details ?? []).map((detail, index) => (
                   <div key={`${detail.label}-${index}`}>
@@ -955,6 +1031,58 @@ export default function Portfolio() {
               </article>
             </div>
           </div>
+        </section>
+
+        <section className="certificates-section" id="certificates">
+          <div className="section-heading">
+            <div>
+              <p className="eyebrow"><span /> Credentials</p>
+              <h2>Certificates</h2>
+            </div>
+            {adminAuthenticated ? (
+              <button className="certificate-add-button" type="button" onClick={() => certificateInput.current?.click()}>
+                Add certificate <span>＋</span>
+              </button>
+            ) : (
+              <p>Training, course completion, and professional certificates.</p>
+            )}
+          </div>
+          {certificates.length > 0 ? (
+            <div className="certificate-grid">
+              {certificates.map((certificate) => (
+                <button
+                  className="certificate-card"
+                  type="button"
+                  key={certificate.id}
+                  onClick={() => setZoomedPhoto(certificate)}
+                  aria-label={`View certificate: ${certificate.title}`}
+                >
+                  <div className="certificate-image">
+                    <Image src={certificate.url} alt={certificate.title} width={800} height={600} unoptimized />
+                  </div>
+                  <div className="certificate-caption">
+                    <strong>{certificate.title}</strong>
+                    {certificate.issuer && <span>{certificate.issuer}</span>}
+                  </div>
+                </button>
+              ))}
+            </div>
+          ) : (
+            <div className="certificate-empty">
+              <span>No certificates added yet</span>
+              <p>{adminAuthenticated ? "Use Add certificate to place your first credential here." : "Certificates will appear here."}</p>
+            </div>
+          )}
+          {adminAuthenticated && (
+            <input
+              ref={certificateInput}
+              type="file"
+              accept="image/jpeg,image/png,image/webp,image/avif,image/gif"
+              multiple
+              onChange={addCertificates}
+              hidden
+            />
+          )}
         </section>
 
         <section className="tour-section" id="tour">
@@ -1169,7 +1297,7 @@ export default function Portfolio() {
           <h2>Let&apos;s work<br /><em>and build together.</em></h2>
           <div className="contact-actions">
             <a className="button-primary" href={`mailto:${profile.email}`}>Send an email <span>↗</span></a>
-            <a className="button-quiet" href="https://github.com/yourusername" target="_blank" rel="noreferrer">GitHub profile <span>↗</span></a>
+            <a className="button-quiet" href={profile.githubUrl || DEFAULT_PORTFOLIO.profile.githubUrl} target="_blank" rel="noreferrer">GitHub profile <span>↗</span></a>
           </div>
         </section>
       </main>
@@ -1253,6 +1381,15 @@ export default function Portfolio() {
                   <input value={profileDraft.location} onChange={(event) => updateProfileDraft("location", event.target.value)} />
                 </label>
               </div>
+              <label>
+                GitHub profile URL
+                <input
+                  type="url"
+                  value={profileDraft.githubUrl || DEFAULT_PORTFOLIO.profile.githubUrl}
+                  onChange={(event) => updateProfileDraft("githubUrl", event.target.value)}
+                  placeholder="https://github.com/yourusername"
+                />
+              </label>
               <section className="profile-details-editor" aria-label="Additional profile details">
                 <div className="profile-detail-heading">
                   <div>
@@ -1372,6 +1509,52 @@ export default function Portfolio() {
               <button className="editor-save" type="submit">Save projects and skills</button>
             </form>
 
+            <section className="photo-manager certificate-manager">
+              <div className="photo-manager-heading">
+                <div>
+                  <h3>Certificates</h3>
+                  <p>Add certificate images and set their names and issuing organizations.</p>
+                </div>
+                <button type="button" onClick={() => certificateInput.current?.click()}>＋ Add certificate</button>
+              </div>
+              {certificates.length === 0 ? (
+                <p className="photo-manager-empty">No certificates added yet.</p>
+              ) : (
+                <ul>
+                  {certificates.map((certificate) => (
+                    <li key={certificate.id}>
+                      <Image src={certificate.url} alt="" width={72} height={54} unoptimized />
+                      <label>
+                        Certificate name
+                        <input
+                          value={certificate.title}
+                          onChange={(event) => setPortfolio((current) => ({
+                            ...current,
+                            certificates: (current.certificates ?? []).map((item) =>
+                              item.id === certificate.id ? { ...item, title: event.target.value } : item),
+                          }))}
+                          onBlur={(event) => void updateCertificate(certificate.id, { title: event.target.value })}
+                        />
+                      </label>
+                      <label>
+                        Issuer
+                        <input
+                          value={certificate.issuer}
+                          onChange={(event) => setPortfolio((current) => ({
+                            ...current,
+                            certificates: (current.certificates ?? []).map((item) =>
+                              item.id === certificate.id ? { ...item, issuer: event.target.value } : item),
+                          }))}
+                          onBlur={(event) => void updateCertificate(certificate.id, { issuer: event.target.value })}
+                        />
+                      </label>
+                      <button type="button" onClick={() => void deleteCertificate(certificate.id)} aria-label={`Delete ${certificate.title}`}>Delete</button>
+                    </li>
+                  ))}
+                </ul>
+              )}
+            </section>
+
             <section className="photo-manager">
               <div className="photo-manager-heading">
                 <div>
@@ -1428,11 +1611,11 @@ export default function Portfolio() {
             <header className="photo-crop-header">
               <div>
                 <p className="eyebrow"><span /> Photo preparation</p>
-                <h2 id="crop-title">{cropSession.kind === "profile" ? "Crop your profile photo" : "Crop tour photo"}</h2>
-                {cropSession.kind === "gallery" && cropSession.files.length > 1 && (
+                <h2 id="crop-title">{cropSession.kind === "profile" ? "Crop your profile photo" : cropSession.kind === "certificate" ? "Crop certificate" : "Crop tour photo"}</h2>
+                {(cropSession.kind === "gallery" || cropSession.kind === "certificate") && cropSession.files.length > 1 && (
                   <p className="photo-crop-progress">Photo {cropSession.index + 1} of {cropSession.files.length}</p>
                 )}
-                {cropSession.kind === "gallery" && cropSession.uploaded > 0 && (
+                {(cropSession.kind === "gallery" || cropSession.kind === "certificate") && cropSession.uploaded > 0 && (
                   <p className="photo-crop-progress">
                     {cropSession.uploaded} photo{cropSession.uploaded === 1 ? "" : "s"} saved; retry will continue with the rest.
                   </p>
@@ -1466,12 +1649,16 @@ export default function Portfolio() {
             </div>
             <p className="photo-crop-help">
               Drag the photo to reposition it, then adjust the zoom.
-              {cropSession.kind === "profile" ? " Profile photos use a square crop." : " Choose square or landscape for this tour photo."}
+              {cropSession.kind === "profile"
+                ? " Profile photos use a square crop."
+                : cropSession.kind === "certificate"
+                  ? " Choose a crop that keeps the full certificate readable."
+                  : " Choose square or landscape for this tour photo."}
             </p>
-            {cropSession.kind === "gallery" && (
+            {(cropSession.kind === "gallery" || cropSession.kind === "certificate") && (
               <>
                 <label className="photo-crop-title">
-                  Photo name
+                  {cropSession.kind === "certificate" ? "Certificate name" : "Photo name"}
                   <input
                     value={cropSession.titles[cropSession.index]}
                     onChange={(event) => {

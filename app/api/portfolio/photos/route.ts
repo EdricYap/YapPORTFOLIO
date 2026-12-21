@@ -9,7 +9,7 @@ import {
   savePortfolioData,
   uploadPortfolioImage,
 } from "@/lib/server/portfolio-store";
-import type { TourPhoto } from "@/lib/portfolio";
+import type { Certificate, TourPhoto } from "@/lib/portfolio";
 
 const ALLOWED_IMAGE_TYPES = new Set([
   "image/avif",
@@ -40,16 +40,16 @@ export async function POST(request: Request) {
     const files = formData.getAll("files").filter((entry): entry is File => entry instanceof File);
     const aspect = formData.get("aspect");
     const titles = formData.getAll("titles").map((entry) => typeof entry === "string" ? entry.trim() : "");
-    if ((kind !== "gallery" && kind !== "profile") || files.length === 0) {
+    if ((kind !== "gallery" && kind !== "profile" && kind !== "certificate") || files.length === 0) {
       return Response.json({ error: "Choose one or more image files to upload." }, { status: 400 });
     }
-    if (kind === "gallery" && (
+    if ((kind === "gallery" || kind === "certificate") && (
       titles.length !== files.length ||
       titles.some((title) => title.length === 0 || title.length > 240)
     )) {
       return Response.json({ error: "Enter a photo name of no more than 240 characters for each photo." }, { status: 400 });
     }
-    if (kind === "gallery" && aspect !== null && aspect !== "square" && aspect !== "landscape") {
+    if ((kind === "gallery" || kind === "certificate") && aspect !== null && aspect !== "square" && aspect !== "landscape") {
       return Response.json({ error: "Choose a square or landscape photo crop." }, { status: 400 });
     }
     if ((kind === "profile" && files.length !== 1) || files.length > MAX_FILES_PER_UPLOAD) {
@@ -69,17 +69,18 @@ export async function POST(request: Request) {
     const previousProfilePath = portfolio.profile.photoPath;
     const uploadedPaths: string[] = [];
     try {
-      const uploaded: TourPhoto[] = [];
+      const uploaded: Array<TourPhoto | Certificate> = [];
       for (const [index, file] of files.entries()) {
         const path = `${kind}/${randomUUID()}-${safeFileName(file.name)}`;
         const url = await uploadPortfolioImage(file, path);
         uploadedPaths.push(path);
         uploaded.push({
           id: randomUUID(),
-          title: kind === "gallery" ? titles[index] : file.name.replace(/\.[^.]+$/, "") || "Profile photo",
+          title: kind === "gallery" || kind === "certificate" ? titles[index] : file.name.replace(/\.[^.]+$/, "") || "Profile photo",
           path,
           url,
-          ...(kind === "gallery" ? { aspect: aspect === "landscape" ? "landscape" as const : "square" as const } : {}),
+          ...(kind === "gallery" || kind === "certificate" ? { aspect: aspect === "landscape" ? "landscape" as const : "square" as const } : {}),
+          ...(kind === "certificate" ? { issuer: "Certificate issuer" } : {}),
         });
       }
 
@@ -102,7 +103,14 @@ export async function POST(request: Request) {
         return Response.json({ portfolio, warning });
       }
 
-      portfolio.photos = [...portfolio.photos, ...uploaded];
+      if (kind === "certificate") {
+        portfolio.certificates = [
+          ...(portfolio.certificates ?? []),
+          ...(uploaded as Certificate[]),
+        ];
+      } else {
+        portfolio.photos = [...portfolio.photos, ...(uploaded as TourPhoto[])];
+      }
       await savePortfolioData(portfolio);
       return Response.json({ portfolio });
     } catch (error) {

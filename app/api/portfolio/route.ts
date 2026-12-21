@@ -50,6 +50,7 @@ export async function PUT(request: Request) {
       data.profile.role.length > 160 ||
       data.profile.description.length > 6000 ||
       data.profile.email.length > 320 ||
+      (data.profile.githubUrl?.length ?? 0) > 1000 ||
       data.profile.location.length > 160 ||
       data.profile.details?.some((detail) => detail.label.length > 80 || detail.value.length > 500) ||
       data.projects.some((project) =>

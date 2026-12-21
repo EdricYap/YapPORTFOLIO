@@ -1,4 +1,4 @@
-import type { PortfolioData, PortfolioProfile, TourPhoto } from "@/lib/portfolio";
+import type { Certificate, PortfolioData, PortfolioProfile, TourPhoto } from "@/lib/portfolio";
 
 const DATABASE_NAME = "yap-portfolio-local";
 const DATABASE_VERSION = 1;
@@ -12,6 +12,7 @@ interface StoredPortfolio {
   projects: PortfolioData["projects"];
   skills: PortfolioData["skills"];
   photos: Array<{ id: string; title: string; aspect?: TourPhoto["aspect"]; blob: Blob }>;
+  certificates: Array<{ id: string; title: string; issuer: string; aspect?: Certificate["aspect"]; blob: Blob }>;
 }
 
 interface LocalSaveOptions {
@@ -78,6 +79,11 @@ export async function loadLocalPortfolio(fallback: PortfolioData) {
     objectUrls.push(url);
     return { id, title, url, path: `gallery/${id}`, aspect };
   });
+  const certificates: Certificate[] = (stored.certificates ?? []).map(({ id, title, issuer, aspect, blob }) => {
+    const url = URL.createObjectURL(blob);
+    objectUrls.push(url);
+    return { id, title, issuer, url, path: `certificate/${id}`, aspect };
+  });
 
   return {
     portfolio: {
@@ -89,6 +95,7 @@ export async function loadLocalPortfolio(fallback: PortfolioData) {
       projects: stored.projects,
       skills: stored.skills,
       photos,
+      certificates,
     },
     objectUrls,
   };
@@ -106,6 +113,17 @@ export async function saveLocalPortfolio(data: PortfolioData, options: LocalSave
   const profilePhoto = options.profilePhoto !== undefined
     ? options.profilePhoto
     : previous?.profilePhoto ?? null;
+  const certificates = data.certificates.map((certificate) => {
+    const blob = options.photoBlobs?.get(certificate.id) ?? previous?.certificates?.find((item) => item.id === certificate.id)?.blob;
+    if (!blob) throw new Error(`Could not find the saved image for "${certificate.title}". Please add it again.`);
+    return {
+      id: certificate.id,
+      title: certificate.title,
+      issuer: certificate.issuer,
+      aspect: certificate.aspect,
+      blob,
+    };
+  });
   const { photoUrl: _photoUrl, photoPath: _photoPath, ...profile } = data.profile;
   void _photoUrl;
   void _photoPath;
@@ -115,6 +133,7 @@ export async function saveLocalPortfolio(data: PortfolioData, options: LocalSave
     projects: data.projects,
     skills: data.skills,
     photos,
+    certificates,
   };
 
   const database = await openDatabase();
